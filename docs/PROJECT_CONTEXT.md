@@ -1,5 +1,9 @@
 # M²Shelf 当前项目上下文
 
+## 2026-12-13 公开发布 0.5.21
+
+`v0.5.21`（`41a74ac0db8ab18f9313ad3bc6e45344a5807d79`）的 Windows x64 安装包与 Portable 由 GitHub Actions（Run `49088690336`）构建，两项产物均通过 GitHub 官方 Sigstore attestation 校验。经所有者通过加密密钥 U 盘离线签名后，已公开发布 `M2Shelf-Setup-0.5.21-x64.exe`（`bfc7b0f785fba92ddbfd3bd1008e65a3a1c8bef6c5cfea79e5c0b889ec0f5036`，12,028,682 字节）、`M2Shelf-Portable-0.5.21-x64.zip`（`f7b9417b90bcab456db04fb98d69dfb7bf6ec1fe09f2a7368f55628a14b8e93e`，16,113,345 字节）与 `latest.json`（`7014c85f79777bef7f2b7b619e1f463c949655037957fa3d3ed615523cf8a6a0`，4,776 字节）至 `Undermori/M2Shelf` Release；经随包 `M2ShelfUpdater.exe verify` 验签通过，公开 `/releases/latest/download/latest.json` 返回 `0.5.21`，四语 README 与个人博客介绍文档已同步更新。
+
 ## 2026-12-13 0.5.21 版本准备：大体积 PDF 按需渲染与电子书阅读器修复（schema 39）
 
 - **Rust 快速 PDF 解析与有界读取**：新增 `src-tauri/src/pdf_fast.rs`（`FAST_PDF_THRESHOLD_BYTES` = 2 MiB，按需 `Seek` 读取 xref 表/流、页数、Outlines 与封面画像，超长条漫裁剪顶部 2:3 封面）；`ebooks.rs` 与 `comic_reader.rs` 复用有界句柄池减少大文件高频重开，并修复 `db.rs` 与 `ebooks.rs` 的 Clippy 警告。
