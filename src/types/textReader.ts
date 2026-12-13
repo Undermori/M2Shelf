@@ -1,5 +1,7 @@
+import type {TextReaderTheme} from '../lib/readingSkins';
+
 export interface TextReaderSettings {
-  mode: 'PAGED'|'SCROLL'; theme: 'APP'|'PAPER'|'SEPIA'|'NIGHT'|'CUSTOM';
+  mode: 'PAGED'|'SCROLL'; theme: TextReaderTheme;
   fontFamily: 'SYSTEM'|'SERIF'|'MONO'; fontSize: number; fontWeight: number; italic: boolean;
   alignment: 'left'|'center'|'right'|'justify'; lineHeight: number; paragraphSpacing: number;
   letterSpacing: number; wordSpacing: number; maxWidth: number; horizontalMargin: number; verticalMargin: number;

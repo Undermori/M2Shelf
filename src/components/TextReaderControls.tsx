@@ -19,10 +19,7 @@ export function TextReaderControls({value, onChange}: {value: TextReaderSettings
     {range('lineHeight', 'text.lineHeight', 1.2, 2.6, .1)}{range('paragraphSpacing', 'text.paragraphSpacing', 0, 2, .1, 'em')}
     <h3>{t('comic.layout')}</h3>
     {range('maxWidth', 'text.maxWidth', 400, 1200, 20, 'px')}{range('horizontalMargin', 'text.horizontalMargin', 12, 80, 2, 'px')}{range('verticalMargin', 'text.verticalMargin', 12, 80, 2, 'px')}
-    <h3>{t('comic.background')}</h3>
-    <Select aria-label={t('comic.background')} value={value.theme} onChange={e => update('theme', e.target.value as TextReaderSettings['theme'])}>{(['APP','PAPER','SEPIA','NIGHT','CUSTOM'] as const).map(v => <option value={v} key={v}>{t(`text.theme${v}`)}</option>)}</Select>
-    {value.theme === 'CUSTOM' && <div className="reader-colors"><label><span>{t('comic.background')}</span><input type="color" aria-label={t('comic.background')} value={value.backgroundColor} onChange={e => update('backgroundColor', e.target.value)}/></label><label><span>{t('text.textColor')}</span><input type="color" aria-label={t('text.textColor')} value={value.textColor} onChange={e => update('textColor', e.target.value)}/></label></div>}
     <details className="text-color-filters"><summary>{t('text.filters')}</summary>{range('brightness','text.brightness',50,150,5,'%')}{range('contrast','text.contrast',50,150,5,'%')}{range('saturation','text.saturation',0,150,5,'%')}{range('sepia','text.sepia',0,100,5,'%')}{range('hue','text.hue',0,360,5,'°')}<label className="switch-field settings-switch-row"><span>{t('text.negative')}</span><input aria-label={t('text.negative')} type="checkbox" checked={value.negative} onChange={e => update('negative',e.target.checked)}/><i/></label></details>
-    <button className="button secondary" type="button" onClick={() => onChange({...defaultTextReaderSettings})}>{t('text.reset')}</button>
+    <button className="button secondary" type="button" onClick={() => onChange({...defaultTextReaderSettings, theme: value.theme, backgroundColor: value.backgroundColor, textColor: value.textColor})}>{t('text.reset')}</button>
   </div>;
 }

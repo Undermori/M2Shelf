@@ -3,9 +3,11 @@ import { describe, expect, it } from 'vitest';
 import { isShortcutHelpKey, shortcutCopy } from './shortcutHelp';
 
 describe('shortcut help activation', () => {
-  it('supports question-mark layouts without intercepting IME or modified commands', () => {
+  it('supports question-mark, F1 and Ctrl+/ without intercepting IME or modified commands', () => {
     expect(isShortcutHelpKey(new KeyboardEvent('keydown', {key: '?', shiftKey: true}))).toBe(true);
     expect(isShortcutHelpKey(new KeyboardEvent('keydown', {key: '/', code: 'Slash', shiftKey: true}))).toBe(true);
+    expect(isShortcutHelpKey(new KeyboardEvent('keydown', {key: 'F1'}))).toBe(true);
+    expect(isShortcutHelpKey(new KeyboardEvent('keydown', {key: '/', code: 'Slash', ctrlKey: true}))).toBe(true);
     for (const flags of [{isComposing:true}, {ctrlKey:true}, {metaKey:true}, {altKey:true}]) {
       expect(isShortcutHelpKey(new KeyboardEvent('keydown', {key: '?', ...flags}))).toBe(false);
     }

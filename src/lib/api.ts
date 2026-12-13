@@ -4,8 +4,25 @@ import type {SearchFilters,TidyIssue,PdfCoverRequest} from "../types/incremental
 import type {BookCatalogue,BookCorrection} from '../types/catalogue';
 import type {WorkNoteEntry, WorkNoteQuery, ScreenshotFolder, ScreenshotImage, ScreenshotQuery, StudioPage, WorkbenchSortPreferences, WorkbenchSortUpdate} from '../types/workbench';
 import type {CollectionTarget} from '../types/collection';
-import type {WorkspaceFolder, WorkspaceListing, WorkspaceSort} from '../types/workspace';
+import type {
+  WorkspaceFolder,
+  WorkspaceListing,
+  WorkspaceSort,
+  WorkspaceEntry,
+  WorkspaceFileMeta,
+  WorkspaceStarTarget,
+  WorkspaceFilePreviewInfo,
+  WorkspaceTextPreview,
+  WorkspaceDragItem,
+  WorkspaceVirtualMode,
+  FreeNoteFolderInfo,
+  FreeNotesListing,
+  FreeNoteDocument,
+  TargetWorkbenchLinks,
+  WorkbenchFsChanged,
+} from '../types/workspace';
 import {workspaceCopy,workspaceError} from './workspaceCopy';
+import {workbenchV2Copy, freeNoteError} from './workbenchV2Copy';
 import type {TmdbMovie,TmdbBinding,TmdbSearch,TmdbCredentialStatus} from '../types/tmdb';
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -159,6 +176,7 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
     }
     return result;
   } catch (error) {
+    if(String(error).includes('FREE_NOTE_'))throw new M2ShelfError(freeNoteError(error,getActiveLanguage()),error,command);
     if(String(error).includes('WORKSPACE_'))throw new M2ShelfError(workspaceError(error,getActiveLanguage()),error,command);
     if (String(error).includes('SCREENSHOT_')) {
       const code=String(error);
@@ -177,6 +195,23 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
 }
 
 export const desktopAvailable = isTauri();
+
+const READER_BUSY_DELAYS_MS = [25, 60, 120, 220, 380, 600];
+
+async function callReaderBinary<T>(run: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await run();
+    } catch (error) {
+      const text = error instanceof Error ? `${error.name}:${error.message}` : String(error);
+      if (text.includes('COMIC_READER_BUSY') && attempt < READER_BUSY_DELAYS_MS.length) {
+        await new Promise<void>(resolve => setTimeout(resolve, READER_BUSY_DELAYS_MS[attempt]));
+        continue;
+      }
+      throw error;
+    }
+  }
+}
 
 export const api = {
   episodeWatchSnapshot:(nodeId:number,workView:boolean)=>call<import('../types/episodes').EpisodeWatchSnapshot>('episode_watch_snapshot',{nodeId,workView}),
@@ -204,10 +239,10 @@ export const api = {
   revealComicBook: (comicBookId:number)=>call<void>('open_comic_in_explorer',{comicBookId}),
   comicDetail: (nodeId:number)=>call<ComicBook[]>('get_comic_detail',{nodeId}),
   openComicBook: (comicBookId:number)=>call<ComicOpenResult>('open_comic_book',{comicBookId}),
-  readBookDocument: (comicBookId:number,pageIndex:number,expectedRevision:string)=>call<ArrayBuffer>('read_book_document',{comicBookId,pageIndex,expectedRevision}),
-  readEpubIllustration: (comicBookId:number,pageIndex:number,expectedRevision:string,blockIndex:number)=>call<ArrayBuffer>('read_epub_illustration',{comicBookId,pageIndex,expectedRevision,blockIndex}),
-  readPdfRange: (comicBookId:number,begin:number,end:number,expectedRevision:string)=>call<ArrayBuffer>('read_pdf_range',{comicBookId,begin,end,expectedRevision}),
-  readComicPage: (comicBookId:number,pageIndex:number,expectedRevision?:string)=>call<ArrayBuffer>('read_comic_page',{comicBookId,pageIndex,expectedRevision:expectedRevision??null}),
+  readBookDocument: (comicBookId:number,pageIndex:number,expectedRevision:string)=>callReaderBinary(()=>call<ArrayBuffer>('read_book_document',{comicBookId,pageIndex,expectedRevision})),
+  readEpubIllustration: (comicBookId:number,pageIndex:number,expectedRevision:string,blockIndex:number)=>callReaderBinary(()=>call<ArrayBuffer>('read_epub_illustration',{comicBookId,pageIndex,expectedRevision,blockIndex})),
+  readPdfRange: (comicBookId:number,begin:number,end:number,expectedRevision:string)=>callReaderBinary(()=>call<ArrayBuffer>('read_pdf_range',{comicBookId,begin,end,expectedRevision})),
+  readComicPage: (comicBookId:number,pageIndex:number,expectedRevision?:string)=>callReaderBinary(()=>call<ArrayBuffer>('read_comic_page',{comicBookId,pageIndex,expectedRevision:expectedRevision??null})),
   updateComicProgress: (comicBookId:number,pageIndex:number,expectedRevision?:string,textPosition?:TextPosition)=>call<void>('update_comic_progress',{comicBookId,pageIndex,expectedRevision:expectedRevision??null,textPosition:textPosition??null}),
   comicBookmarks: (comicBookId:number)=>call<number[]>('list_comic_bookmarks',{comicBookId}),
   addComicBookmark: (comicBookId:number,pageIndex:number,expectedRevision?:string,textPosition?:TextPosition)=>call<number[]>('add_comic_bookmark',{comicBookId,pageIndex,expectedRevision:expectedRevision??null,textPosition:textPosition??null}),
@@ -252,13 +287,58 @@ export const api = {
   importWorkspaceFolder: (path:string) => call<WorkspaceFolder>('import_workspace_folder',{path}),
   updateWorkspaceFolder: (folderId:number,alias:string,note:string,target:CollectionTarget|null) => call<WorkspaceFolder>('update_workspace_folder',{folderId,alias,note,target}),
   removeWorkspaceFolder: (folderId:number) => call<void>('remove_workspace_folder',{folderId}),
-  workspaceEntries: (folderId:number,relativeDir:string,sortBy:WorkspaceSort='NAME',descending=false) => call<WorkspaceListing>('list_workspace_entries',{folderId,relativeDir,sortBy,descending}),
+  workspaceEntries: (folderId:number,relativeDir:string,sortBy:WorkspaceSort='NAME',descending=false,recursive=false) => call<WorkspaceListing>('list_workspace_entries',{folderId,relativeDir,sortBy,descending,recursive}),
+  workspaceVirtual: (mode:WorkspaceVirtualMode,query='',sortBy:WorkspaceSort='MODIFIED',descending=true) => call<WorkspaceEntry[]>('list_workspace_virtual',{mode,query,sortBy,descending}),
+  updateWorkspaceFileMeta: (folderId:number,relativePath:string,starred:boolean,note:string,tags:string[],expectedMetaUpdatedAt:string|null=null) => call<WorkspaceFileMeta>('update_workspace_file_meta',{folderId,relativePath,starred,note,tags,expectedMetaUpdatedAt}),
+  batchUpdateWorkspaceStarred: (items:WorkspaceStarTarget[],starred:boolean) => call<WorkspaceFileMeta[]>('batch_update_workspace_starred',{items,starred}),
   readWorkspaceThumbnail: (folderId:number,relativePath:string,revision:string) => call<ArrayBuffer>('read_workspace_thumbnail',{folderId,relativePath,revision}),
+  readWorkspacePreview: (folderId:number,relativePath:string,revision:string) => call<ArrayBuffer>('read_workspace_preview',{folderId,relativePath,revision}),
+  inspectWorkspaceFile: (folderId:number,relativePath:string,revision:string) => call<WorkspaceFilePreviewInfo>('inspect_workspace_file',{folderId,relativePath,revision}),
+  readWorkspaceTextPreview: (folderId:number,relativePath:string,revision:string) => call<WorkspaceTextPreview>('read_workspace_text_preview',{folderId,relativePath,revision}),
+  readWorkspacePdfRange: (folderId:number,relativePath:string,revision:string,begin:number,end:number) => call<ArrayBuffer>('read_workspace_pdf_range',{folderId,relativePath,revision,begin,end}),
+  copyWorkspaceImageToClipboard: (folderId:number,relativePath:string,revision:string) => call<void>('copy_workspace_image_to_clipboard',{folderId,relativePath,revision}),
   openWorkspaceFile: (folderId:number,relativePath:string) => call<void>('open_workspace_file',{folderId,relativePath}),
   dragWorkspaceFile: (folderId:number,relativePath:string,revision:string) => isTauri() ? call<boolean>('drag_workspace_file',{folderId,relativePath,revision}) : Promise.resolve(false),
+  dragWorkspaceFiles: (items:WorkspaceDragItem[]) => isTauri() ? call<boolean>('drag_workspace_files',{items}) : Promise.resolve(false),
   revealWorkspaceFile: (folderId:number,relativePath:string) => call<void>('reveal_workspace_file',{folderId,relativePath}),
   workspaceFilePath: (folderId:number,relativePath:string) => call<string>('workspace_file_path',{folderId,relativePath}),
   dragScreenshots: (selection:Array<{id:number;revision:string}>) => isTauri() ? call<boolean>('drag_screenshots',{selection}) : Promise.resolve(false),
+  copyScreenshotToClipboard: (imageId:number,revision:string) => call<void>('copy_screenshot_to_clipboard',{imageId,revision}),
+  targetWorkbenchLinks: (target:CollectionTarget) => call<TargetWorkbenchLinks>('get_target_workbench_links',{target}),
+  applyWorkbenchCover: async (options:{target:CollectionTarget;sourceKind:'SCREENSHOT'|'WORKSPACE';screenshotId?:number;folderId?:number;relativePath?:string;revision:string}) => {
+    const nodeId = await call<number>('apply_workbench_cover',{
+      target: options.target,
+      sourceKind: options.sourceKind,
+      screenshotId: options.screenshotId ?? null,
+      folderId: options.folderId ?? null,
+      relativePath: options.relativePath ?? null,
+      revision: options.revision,
+    });
+    markPosterNodesChanged([nodeId]);
+    window.dispatchEvent(new CustomEvent('m2shelf-cover-changed',{detail:{target:options.target,nodeId}}));
+    window.dispatchEvent(new Event('m2shelf-metadata-changed'));
+    return nodeId;
+  },
+  setWorkbenchWatchActive: (active:boolean) => isTauri() ? call<void>('set_workbench_watch_active',{active}) : Promise.resolve(),
+  onWorkbenchFsChanged: (handler:(event:WorkbenchFsChanged)=>void):Promise<UnlistenFn> => isTauri() ? listen<WorkbenchFsChanged>('workbench-fs-changed',({payload})=>handler(payload)) : Promise.resolve(()=>undefined),
+  getFreeNotesDirectory: () => call<string|null>('get_free_notes_directory'),
+  setFreeNotesDirectory: (directory:string|null) => call<string|null>('set_free_notes_directory',{directory}),
+  openFreeNotesDirectory: () => call<void>('open_free_notes_directory'),
+  listFreeNotes: (query='',subfolder:string|null=null,sort:'recent'|'title'='recent') => call<FreeNotesListing>('list_free_notes',{query,subfolder,sort}),
+  listFreeNoteFolders: (query='',sort:'recent'|'title'='recent') => call<FreeNotesListing[]>('list_free_note_folders',{query,sort}),
+  addFreeNoteFolder: (directory:string) => call<FreeNoteFolderInfo>('add_free_note_folder',{directory}),
+  removeFreeNoteFolder: (rootKey:string) => call<void>('remove_free_note_folder',{rootKey}),
+  openFreeNoteFolder: (rootKey:string,subfolder:string|null=null) => call<void>('open_free_note_folder',{rootKey,subfolder}),
+  deleteFreeNoteFolder: (subfolder:string,expectedRootKey:string,allowNonEmpty=false) => call<void>('delete_free_note_folder',{subfolder,expectedRootKey,allowNonEmpty}),
+  readFreeNote: (relativePath:string,expectedRootKey:string) => call<FreeNoteDocument>('read_free_note',{relativePath,expectedRootKey}),
+  createFreeNote: (subfolder:string,title:string,initialBody:string,expectedRootKey:string) => call<FreeNoteDocument>('create_free_note',{subfolder,title,initialBody,expectedRootKey}),
+  createFreeNoteFolder: (parentSubfolder:string,folderName:string,expectedRootKey:string) => call<string>('create_free_note_folder',{parentSubfolder,folderName,expectedRootKey}),
+  saveFreeNote: (relativePath:string,body:string,expectedRevision:string,expectedRootKey:string) => call<FreeNoteDocument>('save_free_note',{relativePath,body,expectedRevision,expectedRootKey}),
+  renameFreeNote: (relativePath:string,newTitle:string,expectedRootKey:string) => call<FreeNoteDocument>('rename_free_note',{relativePath,newTitle,expectedRootKey}),
+  deleteFreeNote: (relativePath:string,expectedRevision:string,expectedRootKey:string) => call<void>('delete_free_note',{relativePath,expectedRevision,expectedRootKey}),
+  revealFreeNote: (relativePath:string,expectedRootKey:string) => call<void>('reveal_free_note',{relativePath,expectedRootKey}),
+  readFreeNoteAsset: (relativePath:string,assetPath:string,expectedRootKey:string) => call<ArrayBuffer>('read_free_note_asset',{relativePath,assetPath,expectedRootKey}),
+  readExternalMarkdownFile: (path:string) => call<FreeNoteDocument>('read_external_markdown_file',{path}),
   autoMatchScreenshots: (folderId:number|null) => call<import('../types/workbench').AutoMatchScreenshotsResult>('auto_match_screenshots',{folderId}),
   screenshotFolders: () => call<ScreenshotFolder[]>('list_screenshot_folders'),
   importScreenshotFolder: (path: string) => call<ScreenshotFolder>('import_screenshot_folder', {path}),
@@ -269,6 +349,7 @@ export const api = {
   locateScreenshot: (imageId: number, sort: import('../types/workbench').ScreenshotSort = 'MODIFIED', descending = true) => call<import('../types/workbench').ScreenshotLocation>('locate_screenshot', {imageId, sort, descending}),
   batchUpdateScreenshots: (images: ScreenshotImage[], action: import('../types/workbench').ScreenshotBatchAction) => call<ScreenshotImage[]>('batch_update_screenshots', {selection: images.map(({id,revision,note,tags,starred,ownTarget})=>({id,revision,note,tags,starred,ownTarget:ownTarget??null})), action}),
   updateScreenshot: (image: ScreenshotImage) => call<ScreenshotImage>('update_screenshot', {imageId: image.id, revision: image.revision, note: image.note, tags: image.tags, starred: image.starred, target: image.ownTarget??null}),
+  setScreenshotStarred: (imageId: number, revision: string, starred: boolean) => call<ScreenshotImage>('set_screenshot_starred', {imageId, revision, starred}),
   readScreenshot: (imageId: number, revision: string, thumbnail: boolean) => call<ArrayBuffer>('read_screenshot_image', {imageId, revision, thumbnail}),
   revealScreenshot: (imageId: number, revision: string) => call<void>('reveal_screenshot', {imageId, revision}),
   saveNote:(target:import('../types/collection').CollectionTarget,body:string,revision:number)=>call<import("../types/next6").NoteResult>("save_private_note",{target,body,revision}),
@@ -410,6 +491,23 @@ export async function chooseWorkspaceDirectory():Promise<string|null> {
   if(!isTauri())throw new DesktopOnlyError();
   const selected=await localizedOpen({directory:true,multiple:false,title:workspaceCopy[getActiveLanguage()].import});
   return typeof selected==='string'?selected:null;
+}
+
+export async function chooseFreeNotesDirectory():Promise<string|null> {
+  if(!isTauri())throw new DesktopOnlyError();
+  const selected=await localizedOpen({directory:true,multiple:false,title:workbenchV2Copy[getActiveLanguage()].chooseFreeNotesDir});
+  return typeof selected==='string'?selected:null;
+}
+
+export async function chooseExternalMarkdownFile(): Promise<string | null> {
+  if (!isTauri()) throw new DesktopOnlyError();
+  const selected = await localizedOpen({
+    directory: false,
+    multiple: false,
+    title: workbenchV2Copy[getActiveLanguage()].openExternalMarkdown,
+    filters: [{ name: workbenchV2Copy[getActiveLanguage()].freeNoteFileFilter, extensions: ["md", "markdown", "txt"] }],
+  });
+  return typeof selected === "string" ? selected : null;
 }
 
 export async function choosePlayerExecutable(): Promise<string | null> {

@@ -82,7 +82,15 @@ impl TextReaderSettings {
         if !matches!(self.mode.as_str(), "PAGED" | "SCROLL")
             || !matches!(
                 self.theme.as_str(),
-                "APP" | "PAPER" | "SEPIA" | "NIGHT" | "CUSTOM"
+                "APP"
+                    | "PAPER"
+                    | "SEPIA"
+                    | "SOLARIZED"
+                    | "GREEN"
+                    | "DUSK"
+                    | "NORD"
+                    | "NIGHT"
+                    | "CUSTOM"
             )
             || !matches!(self.font_family.as_str(), "SYSTEM" | "SERIF" | "MONO")
             || !matches!(
@@ -168,6 +176,26 @@ mod tests {
                 .unwrap(),
             "light"
         );
+        for skin in [
+            "PAPER",
+            "SEPIA",
+            "SOLARIZED",
+            "GREEN",
+            "DUSK",
+            "NORD",
+            "NIGHT",
+        ] {
+            let saved = save(
+                &database,
+                TextReaderSettings {
+                    theme: skin.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(saved.theme, skin);
+            assert_eq!(get(&database).unwrap().theme, skin);
+        }
         database
             .connect()
             .unwrap()

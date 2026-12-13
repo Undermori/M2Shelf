@@ -200,6 +200,17 @@ impl Factory {
             )
             .map_err(|e| e.to_string())?;
         }
+        if smart {
+            c.execute_batch(include_str!(
+                "../../../src-tauri/migrations/0039_workbench_studio_v2.sql"
+            ))
+            .map_err(|e| e.to_string())?;
+            c.execute(
+                "INSERT INTO mediashelf_schema_migrations(version) VALUES(39)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         let video = matches!(
             kind,
             LibraryKind::Video | LibraryKind::Animation | LibraryKind::LiveAction

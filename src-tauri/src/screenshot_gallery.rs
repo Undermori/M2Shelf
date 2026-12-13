@@ -1010,6 +1010,7 @@ pub fn list(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn list_filtered(
     db: &Database,
@@ -1023,6 +1024,27 @@ pub fn list_filtered(
     sort: Option<ScreenshotSort>,
     descending: Option<bool>,
 ) -> AppResult<ScreenshotPage> {
+    list_filtered_v2(
+        db, folder_id, query, t, starred, false, false, None, offset, limit, tag, sort, descending,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn list_filtered_v2(
+    db: &Database,
+    folder_id: Option<i64>,
+    query: String,
+    t: Option<Target>,
+    starred: bool,
+    unlinked_only: bool,
+    untagged_only: bool,
+    orientation: Option<String>,
+    offset: i64,
+    limit: i64,
+    tag: Option<String>,
+    sort: Option<ScreenshotSort>,
+    descending: Option<bool>,
+) -> AppResult<ScreenshotPage> {
     text_limit(&query, 500)?;
     if let Some(tag) = &tag {
         text_limit(tag, 80)?;
@@ -1030,6 +1052,13 @@ pub fn list_filtered(
     if offset < 0 || !(1..=100).contains(&limit) {
         return Err("SCREENSHOT_LIMIT".into());
     }
+    let orientation_sql = match orientation.as_deref() {
+        None | Some("") | Some("ALL") => "",
+        Some("LANDSCAPE") => " AND i.width > i.height",
+        Some("PORTRAIT") => " AND i.height > i.width",
+        Some("SQUARE") => " AND i.width = i.height",
+        _ => return Err("SCREENSHOT_LIMIT".into()),
+    };
     let order = sort.unwrap_or_default().expression();
     let direction = if descending.unwrap_or(true) {
         "DESC"
@@ -1038,13 +1067,94 @@ pub fn list_filtered(
     };
     db.read_snapshot(|c|{validate_target(c,t)?;let(n,b)=ids(t);
         let filter=" WHERE i.available=1 AND (?1 IS NULL OR i.folder_id=?1) AND (?2='' OR instr(lower(i.file_name||' '||i.note||' '||i.tags||' '||f.alias||' '||f.note),lower(?2))>0) AND (?3=0 OR i.starred=1) AND (?4 IS NULL OR CASE WHEN i.node_id IS NULL AND i.book_id IS NULL THEN f.node_id ELSE i.node_id END=?4) AND (?5 IS NULL OR CASE WHEN i.node_id IS NULL AND i.book_id IS NULL THEN f.book_id ELSE i.book_id END=?5)";
-        let filter = format!("{filter} AND (?8 IS NULL OR EXISTS (SELECT 1 FROM json_each(i.tags) WHERE value=?8))");
-        let total=sql(c.query_row(&format!("SELECT count(*) FROM screenshot_images i JOIN screenshot_folders f ON f.id=i.folder_id {filter}"),params![folder_id,query,starred,n,b,limit,offset,tag],|r|r.get(0)))?;
+        let filter = format!("{filter} AND (?8 IS NULL OR EXISTS (SELECT 1 FROM json_each(i.tags) WHERE value=?8)) AND (?9=0 OR (i.node_id IS NULL AND i.book_id IS NULL AND f.node_id IS NULL AND f.book_id IS NULL)) AND (?10=0 OR (i.tags='[]' OR i.tags='')){orientation_sql}");
+        let total=sql(c.query_row(&format!("SELECT count(*) FROM screenshot_images i JOIN screenshot_folders f ON f.id=i.folder_id {filter}"),params![folder_id,query,starred,n,b,limit,offset,tag,unlinked_only,untagged_only],|r|r.get(0)))?;
         let mut s=sql(c.prepare(&format!("{IMAGES}{filter} ORDER BY {order} {direction},i.id {direction} LIMIT ?6 OFFSET ?7")))?;
-        let mut items=sql(sql(s.query_map(params![folder_id,query,starred,n,b,limit,offset,tag],image_row))?.collect::<rusqlite::Result<Vec<_>>>())?;
+        let mut items=sql(sql(s.query_map(params![folder_id,query,starred,n,b,limit,offset,tag,unlinked_only,untagged_only],image_row))?.collect::<rusqlite::Result<Vec<_>>>())?;
         for item in &mut items{item.target=visible_target(c,item.target);item.node_id=item.target.and_then(|t|crate::collection::validate(c,t).ok());item.target_title=target_title(c,item.target)?;}
         Ok(ScreenshotPage{items,total})
     })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetWorkbenchLinks {
+    pub screenshot_count: i64,
+    pub screenshots: Vec<ScreenshotImage>,
+    pub workspace_folders: Vec<crate::workspace_files::WorkspaceFolder>,
+    pub note_length: usize,
+}
+
+pub fn target_links(db: &Database, t: Target) -> AppResult<TargetWorkbenchLinks> {
+    db.read_snapshot(|c| {
+        validate_target(c, Some(t))?;
+        let (n, b) = ids(Some(t));
+        let filter = " WHERE i.available=1 AND (?1 IS NULL OR CASE WHEN i.node_id IS NULL AND i.book_id IS NULL THEN f.node_id ELSE i.node_id END=?1) AND (?2 IS NULL OR CASE WHEN i.node_id IS NULL AND i.book_id IS NULL THEN f.book_id ELSE i.book_id END=?2)";
+        let screenshot_count: i64 = sql(c.query_row(
+            &format!("SELECT count(*) FROM screenshot_images i JOIN screenshot_folders f ON f.id=i.folder_id {filter}"),
+            params![n, b],
+            |r| r.get(0),
+        ))?;
+        let mut s = sql(c.prepare(&format!("{IMAGES}{filter} ORDER BY i.modified_at DESC, i.id DESC LIMIT 16")))?;
+        let mut screenshots = sql(sql(s.query_map(params![n, b], image_row))?.collect::<rusqlite::Result<Vec<_>>>())?;
+        for item in &mut screenshots {
+            item.target = visible_target(c, item.target);
+            item.node_id = item.target.and_then(|tt| crate::collection::validate(c, tt).ok());
+            item.target_title = target_title(c, item.target)?;
+        }
+        let mut ws = sql(c.prepare(
+            "SELECT id,path,alias,note,node_id,book_id,created_at FROM workspace_folders WHERE (?1 IS NULL OR node_id=?1) AND (?2 IS NULL OR book_id=?2) ORDER BY created_at DESC, id DESC LIMIT 24",
+        ))?;
+        let workspace_folders = sql(sql(ws.query_map(params![n, b], |r| {
+            let folder_target = target(r.get(4)?, r.get(5)?);
+            Ok(crate::workspace_files::WorkspaceFolder {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                alias: r.get(2)?,
+                note: r.get(3)?,
+                target: folder_target,
+                node_id: folder_target.and_then(|tt| crate::collection::validate(c, tt).ok()),
+                created_at: r.get(6)?,
+            })
+        }))?.collect::<rusqlite::Result<Vec<_>>>())?;
+        let note_body: String = c
+            .query_row(
+                "SELECT body FROM private_notes WHERE (?1 IS NOT NULL AND node_id=?1) OR (?2 IS NOT NULL AND book_id=?2)",
+                params![n, b],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        Ok(TargetWorkbenchLinks {
+            screenshot_count,
+            screenshots,
+            workspace_folders,
+            note_length: note_body.trim().chars().count(),
+        })
+    })
+}
+
+pub fn copy_to_clipboard(db: &Database, id: i64, expected: String) -> AppResult<()> {
+    let bytes = read(db, id, expected, false)?;
+    let mut reader = image::ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|_| "SCREENSHOT_FORMAT")?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|_| "SCREENSHOT_FORMAT")?;
+    crate::workbench_clipboard::copy_image(&img)
+}
+
+pub(crate) fn read_for_cover(db: &Database, id: i64, expected: String) -> AppResult<Vec<u8>> {
+    let bytes = read(db, id, expected, false)?;
+    if bytes.len() > 24 * 1024 * 1024 {
+        return Err("SCREENSHOT_LIMIT".into());
+    }
+    Ok(bytes)
 }
 
 /// A curation snapshot is independent of the source-file revision. Compare both so
@@ -1187,6 +1297,26 @@ pub fn update_image(
     validate_target(&tx, t)?;
     let (n, b) = ids(t);
     if sql(tx.execute("UPDATE screenshot_images SET note=?1,tags=?2,starred=?3,node_id=?4,book_id=?5 WHERE id=?6 AND revision=?7 AND available=1",params![note,tags,starred,n,b,id,expected]))?!=1{return Err("SCREENSHOT_CHANGED".into());}
+    let result = image(&tx, id)?;
+    sql(tx.commit())?;
+    Ok(result)
+}
+
+pub fn set_starred(
+    db: &Database,
+    id: i64,
+    expected: String,
+    starred: bool,
+) -> AppResult<ScreenshotImage> {
+    let mut c = db.connect()?;
+    let tx = sql(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+    if sql(tx.execute(
+        "UPDATE screenshot_images SET starred=?1 WHERE id=?2 AND revision=?3 AND available=1",
+        params![starred, id, expected],
+    ))? != 1
+    {
+        return Err("SCREENSHOT_CHANGED".into());
+    }
     let result = image(&tx, id)?;
     sql(tx.commit())?;
     Ok(result)
@@ -2240,5 +2370,133 @@ mod tests {
         assert!(sensitive_component(Path::new(
             "C:\\Users\\Example\\AppData\\images"
         )));
+    }
+
+    #[test]
+    fn studio_v2_unlinked_untagged_orientation_and_target_links_work() {
+        let (_temp, db, shots) = fixture();
+        matching_nodes(&db);
+        image::RgbaImage::from_pixel(120, 60, image::Rgba([20, 40, 80, 255]))
+            .save_with_format(shots.join("wide.png"), image::ImageFormat::Png)
+            .unwrap();
+        image::RgbaImage::from_pixel(60, 120, image::Rgba([80, 40, 20, 255]))
+            .save_with_format(shots.join("tall.png"), image::ImageFormat::Png)
+            .unwrap();
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([40, 80, 40, 255]))
+            .save_with_format(shots.join("square.png"), image::ImageFormat::Png)
+            .unwrap();
+        let f = import(&db, shots.to_string_lossy().into_owned()).unwrap();
+        let all = list(&db, Some(f.id), String::new(), None, false, 0, 48).unwrap();
+        assert_eq!(all.total, 3);
+        let wide = all
+            .items
+            .iter()
+            .find(|item| item.file_name == "wide.png")
+            .unwrap();
+        update_image(
+            &db,
+            wide.id,
+            wide.revision.clone(),
+            "构图参考".into(),
+            vec!["构图".into()],
+            true,
+            Some(Target::Node(2)),
+        )
+        .unwrap();
+
+        let unlinked = list_filtered_v2(
+            &db,
+            Some(f.id),
+            String::new(),
+            None,
+            false,
+            true,
+            false,
+            None,
+            0,
+            48,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(unlinked.total, 2);
+
+        let untagged = list_filtered_v2(
+            &db,
+            Some(f.id),
+            String::new(),
+            None,
+            false,
+            false,
+            true,
+            None,
+            0,
+            48,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(untagged.total, 2);
+
+        let portrait = list_filtered_v2(
+            &db,
+            Some(f.id),
+            String::new(),
+            None,
+            false,
+            false,
+            false,
+            Some("PORTRAIT".into()),
+            0,
+            48,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(portrait.total, 1);
+        assert_eq!(portrait.items[0].file_name, "tall.png");
+
+        let square = list_filtered_v2(
+            &db,
+            Some(f.id),
+            String::new(),
+            None,
+            false,
+            false,
+            false,
+            Some("SQUARE".into()),
+            0,
+            48,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(square.total, 1);
+        assert_eq!(square.items[0].file_name, "square.png");
+
+        let links = target_links(&db, Target::Node(2)).unwrap();
+        assert_eq!(links.screenshot_count, 1);
+        assert_eq!(links.screenshots[0].file_name, "wide.png");
+
+        // Atomic star update preserves untouched note and tags
+        let first = &portrait.items[0];
+        let noted = update_image(
+            &db,
+            first.id,
+            first.revision.clone(),
+            "保留备注".into(),
+            vec!["key".into()],
+            false,
+            None,
+        )
+        .unwrap();
+        let starred = set_starred(&db, noted.id, noted.revision.clone(), true).unwrap();
+        assert!(starred.starred);
+        assert_eq!(starred.note, "保留备注");
+        assert_eq!(starred.tags, vec!["key"]);
     }
 }

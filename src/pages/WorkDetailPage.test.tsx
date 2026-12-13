@@ -203,3 +203,85 @@ it('integrates CDs music video and attachments in one top panel while the hero c
  expect(document.querySelector('.child-section')).toBeNull();
  expect(document.querySelector('.comic-reading-section')).toBeNull();
 });
+
+it('decouples multi-work series detail from single-work Bangumi panel and orders child works by release date', () => {
+ const p = props();
+ const series: MediaNode = {
+  ...node,
+  id: 100,
+  mediaKind: 'VIDEO',
+  nodeType: 'CONTAINER',
+  folderName: 'BanG Dream!',
+  displayName: 'BanG Dream!',
+  directVideoCount: 0,
+  totalVideoCount: 34,
+  childMediaBranchCount: 2,
+  tmdbBinding: null,
+  binding: null,
+ };
+ const laterWork: MediaNode = {
+  ...node,
+  id: 102,
+  parentNodeId: 100,
+  mediaKind: 'VIDEO',
+  nodeType: 'AUTO_WORK',
+  folderName: '02 [2025 TV] Ave Mujica',
+  displayName: '02 [2025 TV] Ave Mujica',
+  directVideoCount: 19,
+  totalVideoCount: 19,
+  tmdbBinding: null,
+  binding: {
+   nodeId: 102,
+   provider: 'BANGUMI',
+   providerSubjectId: 454684,
+   providerSubjectType: 2,
+   providerTitle: 'BanG Dream! Ave Mujica',
+   providerTitleCn: 'BanG Dream! Ave Mujica',
+   providerTitleEn: null,
+   providerTitleJa: null,
+   providerTitleKo: null,
+   providerDate: '2025-01-02',
+   providerImageUrl: null,
+   boundAt: '2026-01-01',
+   updatedAt: '2026-01-01',
+   coverCachePath: null,
+   coverDownloadError: null,
+  },
+ };
+ const earlierWork: MediaNode = {
+  ...laterWork,
+  id: 101,
+  folderName: '01 [2023 TV] MyGO',
+  displayName: '01 [2023 TV] MyGO',
+  directVideoCount: 15,
+  totalVideoCount: 15,
+  binding: {
+   ...laterWork.binding!,
+   nodeId: 101,
+   providerSubjectId: 428735,
+   providerTitle: "BanG Dream! It's MyGO!!!!!",
+   providerTitleCn: "BanG Dream! It's MyGO!!!!!",
+   providerDate: '2023-06-29',
+  },
+ };
+ calls.snapshot = vi.fn().mockResolvedValue({
+  nodeId: 100,
+  workView: false,
+  snapshot: 'b'.repeat(64),
+  rows: [{ fileId: 1, watched: true }],
+  watchedEpisodes: 1,
+  totalEpisodes: 34,
+  watchedFiles: 0,
+  totalFiles: 0,
+  latestWatchedFileId: 1,
+  latestWatchedFileName: 'MyGO EP01.mkv',
+ });
+ p.detail = { ...p.detail!, node: series, binding: null, children: [laterWork, earlierWork], mediaFiles: [], nestedMediaFiles: [] };
+ render(<I18nProvider><WorkDetailPage {...p} /></I18nProvider>);
+ expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('BanG Dream!系列');
+ expect(document.querySelector('.metadata-binding')).toBeNull();
+ expect(screen.queryByRole('button', { name: '清空播放进度' })).toBeNull();
+ expect(document.querySelector('.detail-stats')?.textContent).toContain('2 部作品');
+ const titles = [...document.querySelectorAll('.child-section .media-card-copy strong')].map(el => el.textContent);
+ expect(titles).toEqual(["BanG Dream! It's MyGO!!!!!", 'BanG Dream! Ave Mujica']);
+});

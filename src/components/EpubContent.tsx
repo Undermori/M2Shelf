@@ -1,4 +1,4 @@
-import { createElement, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createElement, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {ComicPageCache} from '../lib/comicReader';
 import {api} from '../lib/api';
 import {EpubIllustration} from './EpubIllustration';
@@ -6,26 +6,175 @@ import { useI18n } from "../lib/i18n";
 import type {TextReaderSettings} from '../types/textReader';
 
 export type EpubRun = { text: string; bold?: boolean; italic?: boolean; superscript?: boolean; subscript?: boolean };
-export type EpubBlock = {kind:'anchor';id:string} | { kind: "text"; text: string; tag?: string; runs?: EpubRun[] } | { kind: "image"; data_url: string } | {kind:'imageReference';locator:string;size:number;crc32:number};
+export type EpubBlock = {kind:'anchor';id:string} | { kind: "text"; text: string; tag?: string; runs?: EpubRun[] } | { kind: "image"; data_url: string } | {kind:'imageReference';locator:string;size:number;crc32:number;width?:number;height?:number};
 const tags = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "li"]);
 export const isLocalBookImage = (value: string) => /^data:image\/(?:png|jpeg|gif|webp|avif|bmp);base64,/.test(value);
 
 /** Only application-selected text elements and validated local raster images reach React. */
-export function EpubContent({ blocks, zoom, height, settings, columnWidth, source, onLayout,highlight }: { blocks: EpubBlock[]; zoom: number; height: number; settings?: TextReaderSettings; columnWidth?: number;source?:{bookId:number;chapter:number;revision:string};onLayout?:()=>void;highlight?:{blockIndex:number;start:number;end:number;current?:boolean}[] }) {
+export function EpubContent({ blocks, zoom, height, settings, columnWidth, readingWidth, screen, source, onLayout,highlight }: { blocks: EpubBlock[]; zoom: number; height: number; settings?: TextReaderSettings; columnWidth?: number; readingWidth?: number; screen?: number; source?:{bookId:number;chapter:number;revision:string};onLayout?:()=>void;highlight?:{blockIndex:number;start:number;end:number;current?:boolean}[] }) {
   const { t } = useI18n();
-  const visible=useMemo(()=>new Set<number>(),[blocks]);
+  const articleRef=useRef<HTMLElement>(null);
+  const nodesRef=useRef(new Map<number,HTMLElement>());
+  const cacheRef=useRef<ComicPageCache|null>(null);
+  const failedRef=useRef(new Set<number>());
+  const [,setFailedVersion]=useState(0);
   const [cache,setCache]=useState<ComicPageCache|null>(null);
+  const onLayoutRef=useRef(onLayout);onLayoutRef.current=onLayout;
+  const syncFrameRef=useRef<number|null>(null);
+  const imageRefs=useMemo(()=>blocks.flatMap((block,index)=>block.kind==='imageReference'?[index]:[]),[blocks]);
+  const paged=settings?.mode==='PAGED';
+
+  const syncWindow=useCallback(()=>{
+    const currentCache=cacheRef.current;
+    const articleEl=articleRef.current;
+    if(!currentCache||!articleEl||!imageRefs.length)return;
+    const viewportEl=paged?articleEl.closest('.text-page-frame'):articleEl.closest('.reader-viewport');
+    const viewRect=viewportEl?.getBoundingClientRect();
+    const rects=new Map<number,DOMRect>();
+    for(const index of imageRefs){
+      const node=nodesRef.current.get(index);
+      if(node)rects.set(index,node.getBoundingClientRect());
+    }
+    let visible:number[]=[];
+    const ahead:{idx:number;dist:number}[]=[];
+    const behind:{idx:number;dist:number}[]=[];
+    if(!viewRect||(viewRect.width<=0&&viewRect.height<=0)){
+      visible=imageRefs.slice(0,10);
+    }else if(paged){
+      const viewW=Math.max(200,viewRect.width);
+      const visLeft=viewRect.left+2,visRight=viewRect.right-2;
+      const aheadLimit=viewRect.right+Math.max(600,viewW*1.35);
+      const behindLimit=viewRect.left-Math.max(360,viewW*0.75);
+      for(const idx of imageRefs){
+        const r=rects.get(idx);if(!r)continue;
+        if(r.right>visLeft&&r.left<visRight)visible.push(idx);
+        else if(r.left>=visRight&&r.left<=aheadLimit)ahead.push({idx,dist:r.left-visRight});
+        else if(r.right<=visLeft&&r.right>=behindLimit)behind.push({idx,dist:visLeft-r.right});
+      }
+      if(!visible.length&&!ahead.length&&!behind.length){
+        const centerX=(viewRect.left+viewRect.right)/2;
+        const nearest=[...rects.entries()].map(([idx,r])=>({idx,dist:Math.abs((r.left+r.right)/2-centerX)})).sort((a,b)=>a.dist-b.dist).slice(0,4);
+        ahead.push(...nearest);
+      }
+    }else{
+      const viewH=Math.max(200,viewRect.height);
+      const visTop=viewRect.top-64,visBottom=viewRect.bottom+64;
+      const aheadLimit=viewRect.bottom+Math.max(900,viewH*1.6);
+      const behindLimit=viewRect.top-Math.max(480,viewH*0.8);
+      for(const idx of imageRefs){
+        const r=rects.get(idx);if(!r)continue;
+        if(r.bottom>=visTop&&r.top<=visBottom)visible.push(idx);
+        else if(r.top>visBottom&&r.top<=aheadLimit)ahead.push({idx,dist:r.top-visBottom});
+        else if(r.bottom<visTop&&r.bottom>=behindLimit)behind.push({idx,dist:visTop-r.bottom});
+      }
+      if(!visible.length&&!ahead.length&&!behind.length){
+        const centerY=(viewRect.top+viewRect.bottom)/2;
+        const nearest=[...rects.entries()].map(([idx,r])=>({idx,dist:Math.abs((r.top+r.bottom)/2-centerY)})).sort((a,b)=>a.dist-b.dist).slice(0,4);
+        ahead.push(...nearest);
+      }
+    }
+    ahead.sort((a,b)=>a.dist-b.dist);
+    behind.sort((a,b)=>a.dist-b.dist);
+    const protectedSet=new Set(visible.slice(0,10));
+    const maxWindow=Math.min(12,Math.max(10,visible.length));
+    const demandList:number[]=[];
+    const seen=new Set<number>();
+    for(const idx of [...visible,...ahead.map(x=>x.idx),...behind.map(x=>x.idx)]){
+      if(seen.has(idx))continue;
+      seen.add(idx);
+      demandList.push(idx);
+      if(demandList.length>=maxWindow)break;
+    }
+    currentCache.retain(protectedSet);
+    currentCache.demand(new Set(demandList));
+    for(const idx of demandList){
+      if(currentCache.peek(idx)||currentCache.isPending(idx)||failedRef.current.has(idx))continue;
+      const hadSize=currentCache.sizes.has(idx);
+      const prevSize=currentCache.sizes.get(idx);
+      void currentCache.load(idx).then(value=>{
+        if(cacheRef.current!==currentCache)return;
+        if(value&&(!hadSize||!prevSize||Math.abs(prevSize.width*value.height-prevSize.height*value.width)>Math.max(value.width,value.height)))onLayoutRef.current?.();
+        scheduleSyncRef.current();
+      }).catch(()=>{
+        if(cacheRef.current!==currentCache)return;
+        failedRef.current.add(idx);
+        setFailedVersion(v=>v+1);
+        scheduleSyncRef.current();
+      });
+    }
+  },[imageRefs,paged]);
+
+  const scheduleSync=useCallback(()=>{
+    if(syncFrameRef.current!==null)return;
+    syncFrameRef.current=requestAnimationFrame(()=>{
+      syncFrameRef.current=null;
+      syncWindow();
+    });
+  },[syncWindow]);
+  const scheduleSyncRef=useRef(scheduleSync);
+  scheduleSyncRef.current=scheduleSync;
+
   useEffect(()=>{
-    const next=new ComicPageCache(source?.bookId??0,blocks.map((_,pageIndex)=>({pageIndex,pageName:''})),()=>undefined,(_book,index)=>api.readEpubIllustration(source!.bookId,source!.chapter,source!.revision,index));
-    setCache(next);return()=>next.dispose();
-  },[blocks,source?.bookId,source?.chapter,source?.revision]); // eslint-disable-line react-hooks/exhaustive-deps
+    failedRef.current.clear();
+    setFailedVersion(0);
+    if(!source||!imageRefs.length){cacheRef.current=null;setCache(null);return;}
+    const next=new ComicPageCache(
+      source.bookId,
+      blocks.map((_,pageIndex)=>({pageIndex,pageName:''})),
+      ()=>{if(cacheRef.current===next)scheduleSyncRef.current();},
+      (_book,index)=>api.readEpubIllustration(source.bookId,source.chapter,source.revision,index),
+    );
+    blocks.forEach((block,index)=>{
+      if(block.kind==='imageReference'&&block.width&&block.height)next.seedSize(index,{width:block.width,height:block.height});
+    });
+    cacheRef.current=next;
+    setCache(next);
+    onLayoutRef.current?.();
+    return()=>{
+      if(syncFrameRef.current!==null){cancelAnimationFrame(syncFrameRef.current);syncFrameRef.current=null;}
+      if(cacheRef.current===next)cacheRef.current=null;
+      next.dispose();
+    };
+  },[blocks,imageRefs.length,source?.bookId,source?.chapter,source?.revision]);
+
+  useEffect(()=>{
+    if(!cache||!imageRefs.length)return;
+    scheduleSync();
+    const articleEl=articleRef.current;if(!articleEl)return;
+    const viewportEl=articleEl.closest('.reader-viewport');
+    const frameEl=articleEl.closest('.text-page-frame');
+    const onScroll=()=>scheduleSync();
+    viewportEl?.addEventListener('scroll',onScroll,{passive:true});
+    frameEl?.addEventListener('scroll',onScroll,{passive:true});
+    const observer=typeof ResizeObserver!=='undefined'?new ResizeObserver(()=>scheduleSync()):null;
+    if(viewportEl&&observer)observer.observe(viewportEl);
+    if(frameEl&&observer)observer.observe(frameEl);
+    return()=>{
+      viewportEl?.removeEventListener('scroll',onScroll);
+      frameEl?.removeEventListener('scroll',onScroll);
+      observer?.disconnect();
+    };
+  },[cache,imageRefs,paged,screen,readingWidth,height,scheduleSync]);
+
+  const registerNode=useCallback((index:number,element:HTMLElement|null)=>{
+    if(element)nodesRef.current.set(index,element);
+    else nodesRef.current.delete(index);
+  },[]);
+
+  const retryImage=useCallback((index:number)=>{
+    failedRef.current.delete(index);
+    setFailedVersion(v=>v+1);
+    scheduleSync();
+  },[scheduleSync]);
+
+  const effectiveReadingWidth=readingWidth??columnWidth;
   const contentBlocks=blocks.filter(block=>block.kind!=='anchor');
   const illustrated = contentBlocks.length > 0 && contentBlocks.every(block => block.kind === "image"||block.kind==='imageReference');
   const font = settings?.fontFamily === 'SERIF' ? '"Yu Mincho", "SimSun", Georgia, serif' : settings?.fontFamily === 'MONO' ? 'Consolas, "MS Gothic", monospace' : 'var(--font-ui)';
-  return <article className={`epub-chapter${illustrated ? " is-illustration" : ""}${settings ? ` text-content${settings.mode === 'PAGED' ? ' is-paged' : ''}` : ''}`} style={{ fontSize: `${settings?.fontSize ?? 18 * zoom}px`, "--reading-height": `${height}px`, ...(settings ? {fontFamily: font, fontWeight: settings.fontWeight, fontStyle: settings.italic ? 'italic' : 'normal', textAlign: settings.alignment, lineHeight: settings.lineHeight, letterSpacing: `${settings.letterSpacing}em`, wordSpacing: `${settings.wordSpacing}em`, '--paragraph-spacing': `${settings.paragraphSpacing}em`, height: settings.mode === 'PAGED' ? height : undefined, columnWidth: settings.mode === 'PAGED' ? columnWidth : undefined} : {}) } as React.CSSProperties}>
+  return <article ref={articleRef} className={`epub-chapter${illustrated ? " is-illustration" : ""}${settings ? ` text-content${paged ? ' is-paged' : ''}` : ''}`} style={{ fontSize: `${settings?.fontSize ?? 18 * zoom}px`, "--reading-height": `${height}px`, ...(settings ? {fontFamily: font, fontWeight: settings.fontWeight, fontStyle: settings.italic ? 'italic' : 'normal', textAlign: settings.alignment, lineHeight: settings.lineHeight, letterSpacing: `${settings.letterSpacing}em`, wordSpacing: `${settings.wordSpacing}em`, '--paragraph-spacing': `${settings.paragraphSpacing}em`, height: paged ? height : undefined, columnWidth: paged ? columnWidth : undefined} : {}) } as React.CSSProperties}>
     {blocks.map((block, index) => {
       if(block.kind==='anchor')return <span key={index} data-book-anchor={block.id} data-book-block={index}/>;
-      if(block.kind==='imageReference')return source&&cache?<div data-book-block={index} key={index}><EpubIllustration cache={cache} index={index} visible={visible} onLayout={onLayout}/></div>:null;
+      if(block.kind==='imageReference')return source?<div className="epub-image-block" data-book-block={index} key={index}><EpubIllustration cache={cache} index={index} intrinsicSize={block.width&&block.height?{width:block.width,height:block.height}:undefined} readingWidth={effectiveReadingWidth} readingHeight={height} paged={paged} failed={failedRef.current.has(index)} onRetry={retryImage} registerNode={registerNode}/></div>:null;
       if (block.kind === "image") return isLocalBookImage(block.data_url)
         ? <img data-book-block={index} key={index} src={block.data_url} alt={t("ebook.illustration")} onLoad={onLayout}/> : null;
       const tag = tags.has(block.tag ?? "") ? block.tag! : "p";

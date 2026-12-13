@@ -68,7 +68,7 @@
 }
 
 * { box-sizing: border-box; }
-html, body, #root { width: 100%; min-width: 780px; height: 100%; min-height: 580px; margin: 0; overflow: hidden; }
+html, body, #root { width: 100%; min-width: 560px; height: 100%; min-height: 520px; margin: 0; overflow: hidden; }
 button, input, select { font: inherit; }
 button { color: inherit; }
 img { display: block; }
@@ -1553,3 +1553,54 @@ button.favorites-location:hover { color: var(--text-strong); }
 .collection-backup-settings { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border); }
 .collection-backup-settings > small { display: block; color: var(--text-muted); margin-top: 12px; }
 .collection-backup-settings .dialog-actions { justify-content: flex-start; flex-wrap: wrap; }
+
+/* Derived series cover artwork: single-poster fallback slot or clean 2/3/4-tile grid collage. */
+.series-cover-slot {
+  position: absolute;
+  inset: 0;
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+}
+.series-cover-collage {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  inline-size: 100%;
+  block-size: 100%;
+  gap: 2px;
+  overflow: clip;
+  background: var(--surface-muted);
+}
+.series-cover-collage.is-count-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+}
+.series-cover-collage.is-count-3,
+.series-cover-collage.is-count-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+}
+.series-cover-collage.is-count-3 .series-cover-tile:first-child {
+  grid-row: 1 / -1;
+}
+.series-cover-tile {
+  position: relative;
+  display: block;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: clip;
+  background: var(--surface-muted);
+}
+.cover-frame .series-cover-tile img,
+.detail-cover .series-cover-tile img {
+  position: absolute;
+  inset: 0;
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+}
+.media-card-list .series-cover-collage {
+  gap: 1px;
+}

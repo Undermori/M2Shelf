@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "M²Shelf",
-  "version": "0.5.19",
+  "version": "0.5.21",
   "identifier": "app.morimediashelf.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -16,8 +16,8 @@
         "title": "M²Shelf",
         "width": 1280,
         "height": 800,
-        "minWidth": 900,
-        "minHeight": 640,
+        "minWidth": 560,
+        "minHeight": 520,
         "center": true,
         "visible": false,
         "decorations": false,

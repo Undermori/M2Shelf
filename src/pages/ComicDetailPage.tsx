@@ -7,7 +7,7 @@ import type {ComicBook} from '../types/comic';
 import type {WorkDetailPageProps} from './WorkDetailPage';
 import {api} from '../lib/api';
 import {useI18n} from '../lib/i18n';
-import {canBindBangumi, nodeTypeLabel, nodeDisplayTitle, bindingDisplayTitle, errorMessage} from '../lib/format';
+import {appendSeriesSuffix, canBindBangumi, nodeTypeLabel, nodeDisplayTitle, bindingDisplayTitle, errorMessage} from '../lib/format';
 import {useCoverDataUrl} from '../hooks/useCoverDataUrl';
 import {PosterImage} from '../components/PosterImage';
 import {Icon} from '../components/Icon';
@@ -19,20 +19,23 @@ import {LoadingState} from '../components/LoadingState';
 import {readingFiles} from '../lib/readingFiles';
 import {BookPosterCover} from '../components/BookPosterCard';
 import {DetailCount} from '../components/DetailCount';
+import {DetailWorkbenchLinks} from '../components/DetailWorkbenchLinks';
 import type {LogicalGroup} from '../types/catalogue';
 import type {LibraryRoot} from '../types/media';
 
 /** Unanchored series use the standard book hero and reading table, without a fabricated Node. */
 export function LogicalBookDetail({group,root,revision,onBack,onRoot,onRead,onMenu,onBookMenu}:{group:LogicalGroup;root:LibraryRoot;revision:number;onBack:()=>void;onRoot:()=>void;onRead:(book:ComicBook,list?:ComicBook[])=>void;onMenu:(event:React.MouseEvent)=>void;onBookMenu?:(event:React.MouseEvent,book:ComicBook)=>void}) {
- const {t}=useI18n();
+ const {t,language}=useI18n();
  const metadata=useBookDetailMetadata(group.books,group.coverNode);
  const groupCover=useCoverDataUrl(metadata.target?.kind==='NODE'?group.coverNode:null,revision);
  const [groupImageFailed,setGroupImageFailed]=useState(false);
+ const displayTitle=group.kind==='SERIES'?appendSeriesSuffix(group.title,language):group.title;
  useEffect(()=>setGroupImageFailed(false),[groupCover.coverUrl]);
  return <section className="detail-page comic-detail logical-book-detail">
-  <header className="detail-toolbar"><button className="back-button" type="button" onClick={onBack}><Icon name="arrow-left"/>{t('detail.back')}</button><nav className="breadcrumb" aria-label={t('breadcrumb.location')}><button type="button" onClick={onRoot}>{root.displayName}</button><span className="breadcrumb-segment"><Icon name="chevron"/><span>{group.title}</span></span></nav></header>
-  <div className="detail-content"><section className="detail-hero"><div className="detail-cover" ref={groupCover.coverFrameRef}>{groupCover.coverUrl&&!groupImageFailed?<PosterImage alt={group.title} cacheKey={groupCover.coverCacheKey} src={groupCover.coverUrl} onError={()=>{setGroupImageFailed(true);groupCover.onCoverError?.();}}/>:<BookPosterCover book={metadata.selectedBook??group.books[0]} revision={revision} detail title={group.title}/>}</div><div className="detail-copy"><p className="eyebrow">{t('smart.series')}</p><h1>{group.title}</h1><div className="detail-stats"><DetailCount count={group.books.length} message="comic.readableCount"/></div><div className="detail-actions"><ContinueReadingAction books={group.books} onRead={onRead}/>{metadata.actions}<button className="button ghost detail-more" type="button" onClick={onMenu} aria-label={t('detail.organize')} title={t('detail.organize')}><Icon name="more"/></button></div></div></section>
+  <header className="detail-toolbar"><button className="back-button" type="button" onClick={onBack}><Icon name="arrow-left"/>{t('detail.back')}</button><nav className="breadcrumb" aria-label={t('breadcrumb.location')}><button type="button" onClick={onRoot}>{root.displayName}</button><span className="breadcrumb-segment"><Icon name="chevron"/><span>{displayTitle}</span></span></nav></header>
+  <div className="detail-content"><section className="detail-hero"><div className="detail-cover" ref={groupCover.coverFrameRef}>{groupCover.coverUrl&&!groupImageFailed?<PosterImage alt={displayTitle} cacheKey={groupCover.coverCacheKey} src={groupCover.coverUrl} onError={()=>{setGroupImageFailed(true);groupCover.onCoverError?.();}}/>:<BookPosterCover book={metadata.selectedBook??group.books[0]} revision={revision} detail title={displayTitle}/>}</div><div className="detail-copy"><p className="eyebrow">{t('smart.series')}</p><h1>{displayTitle}</h1><div className="detail-stats"><DetailCount count={group.books.length} message="comic.readableCount"/></div><div className="detail-actions"><ContinueReadingAction books={group.books} onRead={onRead}/>{metadata.actions}<button className="button ghost detail-more" type="button" onClick={onMenu} aria-label={t('detail.organize')} title={t('detail.organize')}><Icon name="more"/></button></div></div></section>
   <DetailUtility note={metadata.note}/>
+  <DetailWorkbenchLinks target={metadata.target} nodeId={group.coverNode?.id}/>
   <section className="content-section comic-reading-section"><div className="section-heading"><div><h2>{t('book.readableFiles')}</h2></div><span>{t('comic.books',{count:group.books.length})}</span></div><ComicBookList books={group.books} onRead={onRead} onBookMenu={onBookMenu}/></section></div>
  </section>;
 }
@@ -97,6 +100,7 @@ export function ComicDetailPage(props: WorkDetailPageProps) {
         </div>
       </section>
       <DetailUtility note={metadata.note}/>
+      <DetailWorkbenchLinks target={metadata.target ?? {kind: 'NODE', id: node.id}} nodeId={node.id}/>
       {(books === null || reading.count > 0 || !!error) && <section className="content-section comic-reading-section">
         <div className="section-heading"><div><h2>{t(node.mediaKind === 'ARTBOOK' ? 'artbook.files' : node.mediaKind === 'EBOOK' ? 'ebook.files' : 'comic.files')}</h2></div><span>{books === null ? '…' : t('comic.books', {count: reading.count})}</span></div>
         {error ? <p role="alert">{error}</p> : books === null ? <LoadingState label={t('comic.loading')}/> : <ComicBookList onBookMenu={props.onBookMenu} books={books} resources={reading.readable} onReadResource={onOpenResource} onRevealResource={onRevealResource} onRead={(book,list) => onReadComic?.(book,list)}/>}

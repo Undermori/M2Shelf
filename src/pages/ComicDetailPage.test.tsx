@@ -54,7 +54,7 @@ describe('complete indexed comic details', () => {
     expect(document.querySelectorAll('.comic-book-row')).toHaveLength(14);
     expect(screen.queryByText('208 册')).toBeNull();
     expect(document.querySelector('.comic-resource-section')).toBeNull();
-    const child = screen.getByText('Original re').closest('article')!;
+    const child = screen.getByText('Original re系列').closest('article')!;
     expect(within(child).getByText(/194 项/)).toBeTruthy();
     expect(screen.queryByText(/附属资源目录/)).toBeNull();
     fireEvent.click(child.querySelector('.media-card-open') ?? child); expect(actions.onOpenChild).toHaveBeenCalledWith(continuation);

@@ -1330,6 +1330,17 @@ pub fn books(connection: &Connection, node_id: i64) -> AppResult<Vec<ComicBook>>
     Ok(books)
 }
 
+pub(crate) fn book_by_id(connection: &Connection, id: i64) -> AppResult<Option<ComicBook>> {
+    let sql = format!(
+        "{} WHERE b.id=?1 AND lower(b.source_path) NOT LIKE '%.zip'",
+        book_select()
+    );
+    connection
+        .query_row(&sql, [id], book_from_row)
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) fn book_select() -> &'static str {
     "SELECT b.id,b.node_id,b.source_kind,b.display_name,b.page_count,b.modified_at,b.index_error,p.last_page_index,p.last_read_at,b.revision,COALESCE(b.reader_format,CASE WHEN b.text_encoding IS NOT NULL THEN 'TXT' ELSE b.document_format END),b.file_size,b.source_path,p.text_block_index,p.text_character_offset FROM comic_books b LEFT JOIN comic_reading_progress p ON p.comic_book_id=b.id"
 }

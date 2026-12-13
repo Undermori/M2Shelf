@@ -31,16 +31,25 @@ async function render(nodeId:number|undefined,book:ComicBook|undefined):Promise<
         bytesRead+=end-begin;
         return new Uint8Array(await api.readPdfRange(request.bookId,begin,end,request.revision));
       };
-      const initial=await read(0,Math.min(65536,request.sourceSize));
+      const initial=await read(0,Math.min(256*1024,request.sourceSize));
       if(stopped)throw new Error('cancelled');
       class Transport extends pdf.PDFDataRangeTransport {
         override requestDataRange(begin:number,end:number){
-          rangeChain=rangeChain.then(async()=>{for(let at=begin;at<end&&!stopped;){const next=Math.min(end,at+2*1024*1024);const bytes=await read(at,next);if(!stopped)this.onDataRange(at,bytes);at=next;}}).catch(fail);
+          rangeChain=rangeChain.then(async()=>{
+            const total=end-begin;if(total<=0||stopped)return;
+            if(total<=2*1024*1024){const bytes=await read(begin,end);if(!stopped)this.onDataRange(begin,bytes);return;}
+            const combined=new Uint8Array(total);
+            for(let at=begin,pos=0;at<end&&!stopped;){
+              const next=Math.min(end,at+2*1024*1024);const bytes=await read(at,next);
+              combined.set(bytes,pos);pos+=bytes.byteLength;at=next;
+            }
+            if(!stopped)this.onDataRange(begin,combined);
+          }).catch(fail);
         }
         override abort(){stopped=true;}
       }
-      const range=new Transport(request.sourceSize,initial,true);
-      const loading=pdf.getDocument({range,rangeChunkSize:256*1024,disableAutoFetch:true,disableStream:true,useSystemFonts:true,disableFontFace:true,enableXfa:false,stopAtErrors:true,maxImageSize:4_000_000,canvasMaxAreaInBytes:12*1024*1024,cMapUrl:new URL('/pdf-resources/cmaps/',window.location.href).href,cMapPacked:true,wasmUrl:new URL('/pdf-resources/wasm/',window.location.href).href});
+      const range=new Transport(request.sourceSize,initial,initial.byteLength>=request.sourceSize);
+      const loading=pdf.getDocument({range,rangeChunkSize:256*1024,disableAutoFetch:true,disableStream:true,useSystemFonts:true,disableFontFace:true,enableXfa:false,stopAtErrors:true,maxImageSize:32_000_000,canvasMaxAreaInBytes:128*1024*1024,cMapUrl:new URL('/pdf-resources/cmaps/',window.location.href).href,cMapPacked:true,wasmUrl:new URL('/pdf-resources/wasm/',window.location.href).href});
       destroy=()=>loading.destroy();
       loading.onPassword=()=>fail(new Error('PDF_PASSWORD'));
       const document=await Promise.race([loading.promise,transportError]);
@@ -48,10 +57,13 @@ async function render(nodeId:number|undefined,book:ComicBook|undefined):Promise<
       try {
         if(stopped)throw new Error('cancelled');
         const natural=page.getViewport({scale:1});
-        const scale=Math.min(768/natural.width,3072/natural.height,Math.sqrt(2_400_000/(natural.width*natural.height)));
+        const tallComic=natural.height>natural.width*2.4&&natural.width>=120;
+        const targetHeight=tallComic?Math.min(natural.height,natural.width*1.5):natural.height;
+        const scale=Math.min(768/natural.width,3072/targetHeight,Math.sqrt(2_400_000/(natural.width*targetHeight)));
         if(!Number.isFinite(scale)||scale<=0)throw new Error('PDF_COVER_LIMIT');
         const viewport=page.getViewport({scale});const canvas=documentElement();
-        canvas.width=Math.max(1,Math.floor(viewport.width));canvas.height=Math.max(1,Math.floor(viewport.height));
+        canvas.width=Math.max(1,Math.floor(viewport.width));
+        canvas.height=Math.max(1,Math.min(Math.floor(viewport.height),tallComic?Math.ceil(canvas.width*1.5):Math.floor(viewport.height)));
         const context=canvas.getContext('2d');if(!context)throw new Error('PDF_COVER_CANVAS');
         const task=page.render({canvas,canvasContext:context,viewport,background:'#ffffff'});cancelRender=()=>task.cancel();
         await Promise.race([task.promise,transportError]);

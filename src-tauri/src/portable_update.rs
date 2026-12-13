@@ -2251,7 +2251,7 @@ fn read_json_bounded<T: for<'de> Deserialize<'de>>(path: &Path, limit: u64) -> R
         if metadata.file_attributes() & 0x400 != 0
             || length == 0
             || length as usize >= buffer.len()
-            || PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize])) != expected
+            || Path::new(&String::from_utf16_lossy(&buffer[..length as usize])) != expected
         {
             return Err("更新 JSON 文件句柄与已验证路径不一致。".into());
         }

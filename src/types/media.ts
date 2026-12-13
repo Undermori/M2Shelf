@@ -6,8 +6,9 @@ export type NodeType =
   | "IGNORED";
 
 export type CoverSource = "BANGUMI" | "MANUAL" | "PLACEHOLDER";
+export type SeriesCoverMode = "COLLAGE" | "FIRST";
 export type ViewMode = "grid" | "list";
-export type CollectionSort = "title-asc" | "title-desc" | "added-desc" | "added-asc" | "modified-desc" | "modified-asc" | "watched-asc" | "watched-desc";
+export type CollectionSort = "title-asc" | "title-desc" | "release-asc" | "release-desc" | "added-desc" | "added-asc" | "modified-desc" | "modified-asc" | "watched-asc" | "watched-desc";
 export type CollectionSortScope = "all" | "browse" | "favorites";
 export type LibraryRecognitionMode = "FOLDER" | "VIDEO_FILE";
 export type LibraryMediaKind = "VIDEO" | "ANIMATION" | "LIVE_ACTION" | "COMIC" | "EBOOK" | "DOUJIN" | "ARTBOOK";
@@ -139,6 +140,12 @@ export interface MediaNode {
   clientCoverRevision?: number;
   /** Presentation-only marker: open a fresh aggregate detail instead of one source node. */
   workView?: boolean;
+  /** Derived representative child work IDs for series cover display (at most 4). */
+  seriesCoverNodeIds?: number[];
+  /** Derived earliest release date among descendant works for series sorting. */
+  seriesReleaseDate?: string | null;
+  /** Derived uniform Bangumi/TMDb subject type across child works (2 = animation, 6 = live-action). */
+  seriesSubjectType?: 1 | 2 | 6 | null;
 }
 
 export interface MediaFile {
@@ -260,6 +267,7 @@ export interface AppSettings {
   autoCheckUpdates: boolean;
   autoScanOnStartup: boolean;
   allResourcesFlattened: boolean;
+  seriesCoverMode?: SeriesCoverMode;
   language: AppLanguage;
   theme: AppTheme;
   coverCacheDirectory: string;

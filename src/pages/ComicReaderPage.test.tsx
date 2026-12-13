@@ -57,6 +57,29 @@ describe('comic library setup and reader',()=>{
  it('keeps one bookmark marker and jumps from the adjacent dropdown',async()=>{reader();await screen.findByRole('img',{name:'第 1 / 8 页'});fireEvent.click(screen.getByRole('button',{name:'添加书签'}));await waitFor(()=>expect(mocks.add).toHaveBeenCalledWith(1,0,'revision'));expect(document.querySelectorAll('.reader-topbar button[aria-label="书签"]')).toHaveLength(0);fireEvent.keyDown(window,{key:'ArrowLeft'});await screen.findByRole('img',{name:'第 3 / 8 页'});fireEvent.click(screen.getByRole('button',{name:/第 3 \/ 8 页/}));chooseOption(screen.getByRole('combobox',{name:'跳转到书签'}),'0');await screen.findByRole('img',{name:'第 1 / 8 页'});});
  it('does not intercept page keys while editing reader settings',async()=>{reader();await screen.findByRole('img',{name:'第 1 / 8 页'});fireEvent.click(screen.getByRole('button',{name:'第 1 / 8 页'}));const input=screen.getByRole('spinbutton',{name:'跳转页码'});fireEvent.keyDown(input,{key:'ArrowLeft'});expect(screen.getByRole('img',{name:'第 1 / 8 页'})).toBeTruthy();});
  it('flushes a decoded visible page before leaving',async()=>{const back=vi.fn();reader({onBack:back});await screen.findByRole('img',{name:'第 1 / 8 页'});await new Promise(resolve=>setTimeout(resolve,40));fireEvent.click(screen.getByRole('button',{name:'返回作品'}));await waitFor(()=>expect(back).toHaveBeenCalledOnce());expect(mocks.progress).toHaveBeenCalledWith(1,0,'revision');});
+ it('blocks exit when saving progress fails and supports retry or forced leave',async()=>{
+  const back=vi.fn();
+  mocks.progress.mockRejectedValueOnce(new Error('SAVE_FAILED')).mockResolvedValueOnce(undefined);
+  reader({onBack:back});
+  await screen.findByRole('img',{name:'第 1 / 8 页'});
+  await new Promise(resolve=>setTimeout(resolve,40));
+  fireEvent.click(screen.getByRole('button',{name:'返回作品'}));
+  await screen.findByText(/阅读进度保存失败/);
+  expect(back).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button',{name:'重试并离开'}));
+  await waitFor(()=>expect(back).toHaveBeenCalledOnce());
+  cleanup();
+
+  const forceBack=vi.fn();
+  mocks.progress.mockRejectedValueOnce(new Error('STILL_FAILING'));
+  reader({onBack:forceBack});
+  await screen.findByRole('img',{name:'第 1 / 8 页'});
+  await new Promise(resolve=>setTimeout(resolve,40));
+  fireEvent.click(screen.getByRole('button',{name:'返回作品'}));
+  await screen.findByRole('button',{name:'仍然离开'});
+  fireEvent.click(screen.getByRole('button',{name:'仍然离开'}));
+  await waitFor(()=>expect(forceBack).toHaveBeenCalledOnce());
+ });
 });
 
 

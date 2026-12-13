@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canBindTmdb, bindingDisplayTitle, compareFileModifiedTimes, compareMediaNodes, formatRelativeTime, nodeDisplayTitle, nodeMatchesQuery } from "./format";
+import { appendSeriesSuffix, canBindTmdb, bindingDisplayTitle, compareFileModifiedTimes, compareMediaNodes, formatRelativeTime, mediaBadge, nodeDisplayTitle, nodeMatchesQuery } from "./format";
 import type { MediaNode } from "../types/media";
 
 describe('manual display names', () => {
@@ -17,6 +17,15 @@ describe('manual display names', () => {
     expect(nodeDisplayTitle(movie)).toBe('Source');
     expect(nodeDisplayTitle({...movie, manualDisplayName: false})).toContain('Movie title');
     expect(nodeDisplayTitle({...bound, manualDisplayName: false}, 'en-US')).toContain('Official EN');
+  });
+  it('appends the localized series suffix to unbound containers without duplicating existing suffixes', () => {
+    const unbound = {displayName: 'BanG Dream!', folderName: 'BanG Dream!', nodeType: 'CONTAINER', userTags: [], binding: null} as unknown as MediaNode;
+    expect(nodeDisplayTitle(unbound, 'zh-CN')).toBe('BanG Dream!系列');
+    expect(nodeDisplayTitle(unbound, 'en-US')).toBe('BanG Dream! Series');
+    expect(nodeDisplayTitle(unbound, 'ja-JP')).toBe('BanG Dream!シリーズ');
+    expect(nodeDisplayTitle(unbound, 'ko-KR')).toBe('BanG Dream! 시리즈');
+    expect(nodeDisplayTitle({...unbound, displayName: '物语系列'}, 'zh-CN')).toBe('物语系列');
+    expect(appendSeriesSuffix('Monogatari Series', 'en-US')).toBe('Monogatari Series');
   });
 });
 
@@ -47,6 +56,21 @@ it("orders by actual watched timestamps and keeps unwatched works last in either
   ] as MediaNode[];
   expect([...nodes].sort((a,b) => compareMediaNodes(a,b,"watched-desc","zh-CN")).map(n => n.id)).toEqual([3,2,1]);
   expect([...nodes].sort((a,b) => compareMediaNodes(a,b,"watched-asc","zh-CN")).map(n => n.id)).toEqual([2,3,1]);
+});
+
+it("orders by release date from Bangumi, active TMDb, or derived series date and keeps undated works last", () => {
+  const nodes = [
+    { id: 1, displayName: "NoDate", folderName: "NoDate", binding: null },
+    { id: 2, displayName: "S2", folderName: "02", binding: { providerDate: "2015-10-10" } },
+    { id: 3, displayName: "S1", folderName: "01", binding: { providerDate: "2014-04-10" } },
+    { id: 4, displayName: "Movie", folderName: "03", tmdbBinding: { active: true, movie: { title: "Movie", releaseDate: "2017-11-11" } } },
+    { id: 5, displayName: "BanG Dream!", folderName: "BanG Dream!", nodeType: "CONTAINER", binding: null, seriesReleaseDate: "2013-07-01" },
+  ] as unknown as MediaNode[];
+  expect([...nodes].sort((a,b) => compareMediaNodes(a,b,"release-asc","zh-CN")).map(n => n.id)).toEqual([5,3,2,4,1]);
+  expect([...nodes].sort((a,b) => compareMediaNodes(a,b,"release-desc","zh-CN")).map(n => n.id)).toEqual([4,2,3,5,1]);
+  expect(nodeDisplayTitle(nodes[4], "zh-CN")).toBe("BanG Dream!系列");
+  expect(mediaBadge({ ...nodes[4], mediaKind: "VIDEO", seriesSubjectType: 2 })).toBe("动画 · 系列");
+  expect(mediaBadge({ ...nodes[4], mediaKind: "VIDEO", seriesSubjectType: 6 })).toBe("影视 · 系列");
 });
 
 it("matches official aliases and multilingual titles independently of the displayed language", () => {

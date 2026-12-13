@@ -182,8 +182,11 @@ export function createPdfThumbnailSource({document:pdf,scheduler}:{document:PDFD
    checkSignal(innerSignal);requested=pdf.getPage(index+1);unsettledPage=requested;
    void requested.then(()=>{if(unsettledPage===requested)unsettledPage=null;},()=>{if(unsettledPage===requested)unsettledPage=null;});
    page=await pdfWithinBudget(requested,innerSignal,deadline);checkSignal(innerSignal);
-   const natural=page.getViewport({scale:1}),size=thumbnailSize(natural.width,natural.height);
-   const viewport=page.getViewport({scale:Math.min(size.width/natural.width,size.height/natural.height)});canvas.width=size.width;canvas.height=size.height;const context=canvas.getContext('2d');if(!context)throw Error('PAGE_PREVIEW_INVALID');
+   const natural=page.getViewport({scale:1});
+   const tallComic=natural.height>natural.width*3&&natural.width>0;
+   const size=thumbnailSize(natural.width,tallComic?natural.width*1.5:natural.height);
+   const scale=tallComic?size.width/natural.width:Math.min(size.width/natural.width,size.height/natural.height);
+   const viewport=page.getViewport({scale});canvas.width=size.width;canvas.height=size.height;const context=canvas.getContext('2d');if(!context)throw Error('PAGE_PREVIEW_INVALID');
    render=page.render({canvas,canvasContext:context,viewport,background:'#fff'});rendered=render.promise;unsettledRender=rendered;
    void rendered.then(()=>{if(unsettledRender===rendered)unsettledRender=null;},()=>{if(unsettledRender===rendered)unsettledRender=null;});
    await pdfWithinBudget(rendered,innerSignal,deadline,()=>render?.cancel());checkSignal(innerSignal);

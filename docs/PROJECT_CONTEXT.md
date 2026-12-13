@@ -1,5 +1,62 @@
 # M²Shelf 当前项目上下文
 
+## 2026-12-13 0.5.21 版本准备：大体积 PDF 按需渲染与电子书阅读器修复（schema 39）
+
+- **Rust 快速 PDF 解析与有界读取**：新增 `src-tauri/src/pdf_fast.rs`（`FAST_PDF_THRESHOLD_BYTES` = 2 MiB，按需 `Seek` 读取 xref 表/流、页数、Outlines 与封面画像，超长条漫裁剪顶部 2:3 封面）；`ebooks.rs` 与 `comic_reader.rs` 复用有界句柄池减少大文件高频重开，并修复 `db.rs` 与 `ebooks.rs` 的 Clippy 警告。
+- **前端离屏 PDF 渲染引擎**：新增 `src/lib/pdfRenderEngine.ts`（`MAX_PAGE_PROXY_POOL = 12`、`MAX_TILE_CACHE_COUNT = 48`、`MAX_TILE_CACHE_BYTES = 384 MiB`）与 `src/components/PdfReaderCanvas.tsx`（2048px 切片高度与离屏位图挂载，`PAGED` / `SCROLL` / `WEBTOON` 三模式及长条漫自动识别 `isTallComicPage`），配合 `ComicReaderPage.tsx` 与 Range 分片读取实现大体积 PDF/条漫稳定流畅阅读。
+- **EPUB / MOBI / AZW3 修复**：更新 `EpubContent.tsx`、`EpubIllustration.tsx`、`DocumentReaderPage.tsx`、`ebooks.rs`、`kindle_books.rs` 与 `textPosition.ts`，解决分栏定位、目录嵌套与 KF8 SVG 插图渲染问题。
+- **0.5.21 发布文档同步**：更新 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json`、`tools/portable-key-tool/Cargo.lock` 至 `0.5.21`，新增 `docs/releases/0.5.21-notes.json` 与 `docs/releases/v0.5.21.md`，并同步更新四语 README 与相关测试。
+
+## 2026-11-26 视觉细节与护眼阅读皮肤升级（本地源码 / schema 39 保持）
+
+- **标签裁切与角标重设计**：`src/styles/ui-polish.css` 将 `.user-tag-pill` 与 `.type-pill` 从 `text-box: trim-both cap alphabetic` 中移除；`src/styles/workspace.css` 调整 `.user-tag-pill` 行高与垂直内边距（18px 盒高），并将网格 `.cover-frame > .system-tag` 重做为带 `1px` 细高光描边与磨砂半透底的微标牌；`BookPosterCard.tsx` 为 `series` 卡片补齐 `is-container` 类名，配合 `::before` 森下红竖条统一标识系列卡片。
+- **系列后缀统一**：`src/lib/format.ts` 抽出 `appendSeriesSuffix` 并解除 `nodeDisplayTitle` 对 `bindingTitle` 的限制（保留 `manualDisplayName` 原样优先与去重逻辑）；同步接入 `SmartMixedBrowser.tsx`、`AllResourcesPage.tsx` 与 `ComicDetailPage.tsx` (`LogicalBookDetail`)；更新 `src/lib/format.test.ts`。
+- **多皮肤护眼阅读体系**：新增 `src/lib/readingSkins.ts` 与 `src/components/ReadingSkinPicker.tsx`（7 套成熟色板 + `APP` / `ORIGINAL` / `CUSTOM`，带 `showLabels` 名称显示及 `READING_SKIN_CHANGE_EVENT` 跨视图同步），扩展 `src-tauri/src/text_reader_settings.rs` 校验白名单与测试、`src/types/textReader.ts`、`src/types/readerFeatures.ts`、`src/lib/freeNotePreferences.ts`（`NoteTypography.skin`）及四语字典（`src/lib/textMessages.ts`、`src/lib/workbenchV2Copy.ts`）；各阅读入口实现单一职责与零重复：在 `ReaderShell.tsx` + `DocumentReaderPage.tsx` 顶栏拆分为独立「皮肤」「笔记」「设置」三面板，`TextReaderControls.tsx` 移除皮肤控件并保留皮肤重置，`NoteReadingToolbar.tsx` + `PrivateNote.tsx` + `UnifiedNotesStudio.tsx` + `FreeNotesStudio.tsx` 顶栏单列 `🎨` 皮肤按钮与 `T` 排版解耦，`WorkspaceQuickLook.tsx` 接入文本/PDF 预览皮肤，`SettingsPage.tsx` 「语言与外观」分组（保持 7 个 `settings-section-body`）提供全局联动；`ui-polish.css` 与 `workspace.css` 统一拉齐设置页全部标签与辅助说明文字规范（14px/600 主标、14px/400 标签、12px/400 次级提示）。测试位于 `src/lib/readingSkins.test.tsx` 与 `DocumentReaderPage.test.tsx`。
+
+## 2026-11-24 统一笔记架构重构与工作台/阅读器健壮性收口（本地源码）
+
+- **统一笔记工作空间与工作台顶栏重做**：
+  - 新增 `src/components/UnifiedNotesStudio.tsx` 并在 `src/pages/OrganizePage.tsx` 直接挂载：彻底移除旧版 `WorkNotesStudio` 与 `已有笔记 | 全部作品 | 文件夹笔记` 三重作用域切换（停用 `m2shelf.notes.scope.v1`，启用 `m2shelf.notes.active.v2` 跨挂载持久化最后激活的作品/自由笔记）；新增零数据全幅欢迎舞台与按需弹窗 `WorkNotePickerModal`（支持全库与媒体类型筛选，不再于左侧长期占位）。
+  - `src/pages/OrganizePage.tsx` 与 `src/styles/workbenchStudio.css` 将工作台 `<h1>` 改为 `.sr-only` 无障碍标题，`.studio-switch` 重构为 40px 无套盒纯底线页签（森下红 2px 伪元素下划线、移除 Tab 冗余 `aria-controls`），`.notes-studio` 高度适配紧凑顶栏；`src/components/PrivateNote.tsx` (`StudioNoteEditor`) 扩展 `headerLeading`、`extraTools`、`extraMenuItems` 与 `.is-unified-editor`，配合 `src/styles/workbench-v2.css` 实现本地 Markdown 与作品笔记 100% 对称的单行 42px 文档顶栏、`.wb-unified-format-strip`、以及预览干净态底栏自动隐藏；四语文案新增于 `src/lib/workbenchV2Copy.ts`（`notesWelcomeTitle` / `notesWelcomeDesc` / `localNotesSection` / `workNotesSection` / `pickWorkModalTitle` / `searchAllNotes` / `newMarkdownNote`）。
+- **多本地笔记文件夹管理、目录树、路径指引与安全删除（2026-11-24 增强）**：
+  - 后端 `src-tauri/src/free_notes.rs`、`commands.rs`、`lib.rs` 与 `workbench_watcher.rs` 扩展 `free_notes_directories` JSON 设置键（零迁移保持 schema 39，同步维护旧 `free_notes_directory` 兼容主目录），将 `validate_root_key` 升级为多根 `resolve_root_by_key` 路由；新增 `list_free_note_folders`、`add_free_note_folder`（排重与防父子嵌套重叠）、`remove_free_note_folder`（仅解绑不删盘，兼容离线目录移除）、`open_free_note_folder` 与 `delete_free_note_folder`（拒绝根目录、显式栈深度检查重解析点/敏感路径/有界条目后再逐项安全删除）；`workbench_watcher.rs` 监听全部有效本地笔记文件夹。
+  - 前端新增 `src/lib/freeNotesTree.ts`（嵌套目录树构建、跨分隔符实时路径预览与非法/保留名校验、有界折叠记忆），`freeNoteSessions.ts` 扩展 `setFreeNoteActiveRoots` / `removeFreeNoteSessionsForRoot` / `removeFreeNoteSessionsInSubfolder`，`PrivateNote.tsx` 新增 `clearPrivateNote`；重构 `UnifiedNotesStudio.tsx`、`SettingsPage.tsx`、`OrganizePage.tsx`、`knowledgeSearch.ts`、`CommandPalette.tsx`、`SearchPage.tsx`、`workbenchV2Copy.ts`（并纳入 `codexI18nConsistency.test.ts` 四语门禁）与 `workbench-v2.css`，实现侧栏多文件夹目录树、右键/悬停快捷删除、新建/重命名实时磁盘路径预览与编辑区普通路径文本面包屑。
+- **自由笔记安全图片、外部只读 Markdown 与共享渲染**：
+  - `src/lib/markdownDoc.ts` 与 `src/components/MarkdownDocumentView.tsx` 扩展 `safeLocalMarkdownImage` 与 `LocalMarkdownImage`，按二进制魔数（PNG/JPEG/WebP/GIF/BMP）创建受控 Blob URL 并在切换/卸载时立即 `revokeObjectURL`，外链图片仅输出屏蔽提示芯片而绝不渲染 `<img>` 或发起联网请求。
+  - `src-tauri/src/free_notes.rs` 强化 `read_note_bytes` 重解析点/文件句柄检验、`create_new(true)` 独占创建、`MAX_SCANNED_ENTRIES = 12_000`（6s）扫描预算与 `truncated` 返回标记，并新增 `read_note_asset`（目录内相对图片读取）和 `read_external_file`（只读独立外部文件）。
+- **窗口位置恢复与后台队列**：`models.rs` / `window_state.rs` / `lib.rs` 扩展 `WindowSize` 可选 `x`/`y` 坐标与 `WindowEvent::Moved(_)` 监听，`resolve_window_placement` 基于全部 `MonitorPlacement` 判定当前或兜底显示区；`video_preview.rs` 改为固定 2-worker 有界队列（24）与 180s 失败路径冷却（最多 512 项）。
+- **并发 CAS 与交互可靠性**：
+  - `src-tauri/src/workspace_files.rs` 与 `WorkspaceQuickLook.tsx`、`WorkspaceFiles.tsx` 增加 `meta_updated_at` 乐观锁及 `WORKSPACE_META_CONFLICT` 错误映射，新增单事务 `batch_update_starred` 命令；`list_virtual` 改为按项目根数量均分扫描配额，`sort_entries` 修复 `TYPE` 降序 `.psd` 在 `.psb` 前；`WorkspaceFiles.tsx` 实现 2D 方向键几何焦点同步、`> 100` 项拖出提醒；`PdfPreviewStage` 停止吞异常并提供重试。
+  - `src-tauri/src/screenshot_gallery.rs`、`ScreenshotStudio.tsx`、`ScreenshotCompareModal.tsx` 新增 `set_screenshot_starred` 原子标星，灯箱同步外部修订变化而不覆写草稿，双图对比拆分左右状态防泄漏与失败重试。
+  - `src/lib/knowledgeSearch.ts` & `src/pages/SearchPage.tsx` 实现按选定 `source` 按需检索、识别真实错误并呈现/跳转自由笔记与星标项目文件；`ComicReaderPage.tsx` & `DocumentReaderPage.tsx` 拦截失败退出提供「重试并离开 / 仍然离开」。
+  - `src-tauri/src/commands.rs`、`src-tauri/src/lib.rs` 与 `src/lib/api.ts` 同步增加 `set_screenshot_starred`、`batch_update_workspace_starred`、`read_free_note_asset`、`read_external_markdown_file`（四语 UI 与报错位于 `workbenchV2Copy.ts` / `workspaceCopy.ts`）。
+
+## 2026-11-23 笔记升级实现与验证边界（本地源码）
+
+共享解析位于 `src/lib/markdownDoc.ts`，React 渲染位于 `MarkdownDocumentView.tsx`，编辑辅助与模式偏好位于 `MarkdownEditorTools.tsx`；`PrivateNote` 不再反向依赖 `FreeNotesStudio`。查找按模型可见文本偏移生成 React mark 节点，不直接替换 DOM。稳定块 ID、唯一标题 ID 与块内偏移用于重读及阅读位置恢复。
+
+`freeNoteSessions.ts` 按 `rootKey + relativePath` 持有草稿和串行保存/读取代次；`FreeNotesStudio` 使用共享会话、当前筛选引用和列表/正文请求代次，退出编辑及变更目标前校验 flush 结果。`NotesLifecycle` 统一作品/文件夹笔记原生关闭守卫；App 的导航、历史、标题栏重载与 F5/Ctrl+R 路径等待保存，设置页更换目录也先刷出笔记。浏览器 beforeunload 只能同步阻止和启动保存，不能保证操作系统强制结束或用户强行放弃未保存提示时恢复草稿。
+
+`FreeNotesStudio` 和工作台 `WorkNotesStudio` / `PrivateNote` 共用阅读工具与快捷键识别：Ctrl+\、F11、Alt+Shift+Z、Alt+Z 同时支持 event.code / event.key，正文 textarea 可切换专注，input 和模态弹窗受保护。工具栏包含清晰图钉、图标文字按钮及窄容器折叠，作品笔记也接入大纲、查找、阅读排版和专注布局。`OrganizePage` 通过 `m2shelf.notes.scope.v1` 恢复 saved/all/folder 范围，明确 request.target 优先；自由笔记模式与作品笔记分开存储，首次默认 preview，原有根身份、最后笔记与滚动恢复继续使用现有有界偏好。
+
+`freeNotePreferences.ts` 在独立 WebView localStorage 键 `m2shelf.freeNotes.reading.v1` 保存排版、固定笔记（最多100）、最近笔记（30）、最近根（20）和阅读位置（50）；不新增数据库表、AppSettings 字段或依赖。原生目录 canonical identity 摘要随 listing/document 返回，全部单文件笔记 IPC 必须携带 expectedRootKey，目录切换和操作共用 lifecycle 锁。非 UTF-8 标记 `readOnly/encoding`，后端拒绝非 UTF-8 与空 revision 覆盖；文件名后缀判断使用安全字符边界。
+
+`workbench_watcher` 将工作台 active 意图与 running 线程分离，空配置激活后首次登记目录可启动，notes 根优先占用最多60个监听槽。返回工作台主动对账，`wasInactiveRef` 保留首次挂载不重复安排 160ms 对账的保护。`tauri.conf.json`、`window_state.rs`、页面根最小尺寸及 `validate_project.py` 统一为 560×520；窗口恢复测试覆盖两个单独低于下限的维度、恰好下限、DPI 转换及工作区收缩。仅 main capability 提供 `core:window:allow-set-always-on-top`；置顶为两类笔记共享的本进程会话状态，失败保持原状态。海报源 URL、缩略图、框尺寸、滚动与 content-visibility 契约未修改。
+
+此前可靠性轮次的验证记录为 `NOTES_READING_UPGRADE_20261123.md`，其中描述的限制和替代检查属于当时环境。本次修复通过 TypeScript、rustfmt、6 项窗口状态测试及 96 项非迁移结构检查；快捷键矩阵、保护条件、模式默认值、四语键一致性、CSS 解析及原生 JSON 另经直接断言。完整 Rust 套件为 552 通过、6 失败、17 忽略：两项既有 mpv named-pipe 测试 ConnectTimeout，四项 Portable 事务测试因临时文件原子替换拒绝访问（os error 5）失败。移除 screenshot_gallery 重复 allow 属性、借用 Path 比较及等价折叠 PSD 匹配分支三项机械修正后，严格 all-targets Clippy 及 3 项 PSD/有界 JSON 读取定向测试通过；不改变文件校验、事务或解码语义。Vite/Vitest/浏览器进程创建受 EPERM 限制，完整 Python 校验的临时 SQLite 阶段受权限限制，因此不能宣称完整门禁或渲染验收通过；本轮未进行真实 Windows WebView、副屏和置顶验收。版本、schema、依赖锁、图标与签名/发布状态保持。
+
+## 2026-11-21 工作台 Studio V2、实时自动同步与独立文件夹笔记（本地 0.5.19 / schema 39）
+
+- **数据库与迁移**：新增 [0039_workbench_studio_v2.sql](file:///d:/MS/src-tauri/migrations/0039_workbench_studio_v2.sql)（`workspace_file_meta` 及星标索引）；`collection_backup.rs` 升至 `SCHEMA = 39` 并支持 32–38 历史备份暂存升级；`tools/smart-mixed-shadow` 兼容 schema 25–39。
+- **Rust 原生模块（零新增依赖）**：
+  - `psd_preview.rs`：只读提取 PSD/PSB 的 `8BIM` 缩略图与有界 Raw/PackBits 合并预览及画布元数据。
+  - `video_preview.rs`：只读调用 Windows Shell 原生 `IShellItemImageFactory::GetImage(SIIGBF_THUMBNAILONLY)`（隔离 STA 线程、2 并发限制与 6 秒超时）提取 MP4/MKV/MOV/WebM 等视频真实预览帧，自动修复全零 Alpha 并并入 `workbench_cache`。
+  - `workbench_clipboard.rs`：纯 Win32 FFI `CF_DIB`（32-bit bottom-up BGRA）复制位图至 Windows 剪贴板。
+  - `free_notes.rs`：独立笔记文件夹配置与 `.md` / 子文件夹原子 CRUD，带受保护源根/应用目录/系统路径/重解析点隔离与 CAS 修订冲突检测。
+  - `workbench_watcher.rs`：按需启停的 Win32 目录变更监听器，350ms 防抖推送 `workbench-fs-changed`（`files` / `gallery` / `free-notes`）。
+  - 扩展 `workspace_files.rs`（Flat View 递归列举、虚拟视图 `STARRED`/`RECENT_PROJECTS`/`SEARCH`、单文件星标/备注/标签、PSD 缩略图缓存与预览、`encoding_rs` 文本预览、PDF 2 MiB 分段读取、批量拖出 `drag_sources_batch`、剪贴板复制、封面读取）、`screenshot_gallery.rs`（`list_filtered_v2` 未关联/无标签/横竖方图筛选、`target_links` 聚合查询、剪贴板复制、封面读取）与 `cover_selection.rs`（`apply_from_bytes`）。共通过 190 项前后端命令契约校验。
+- **前端界面与交互**：新增 `WorkbenchContextMenu`、`WorkspaceQuickLook`、`ScreenshotCompareModal`、`DetailWorkbenchLinks`（含 `WorkCoverPickerModal`）、`FreeNotesStudio`（含安全 `SafeMarkdownPreview`）与 `NoteReferenceDrawer`；改造 `OrganizePage`（3 态笔记导航 + 右侧参考抽屉）、`PrivateNote`（外部插入与编辑/分栏/预览模式）、`WorkspaceFiles`（可折叠导航栏、PSD 缩略图、Flat View、多选批量拖出与操作条、Space QuickLook、右键菜单、子目录关联入口常驻、静默实时同步）、`ScreenshotStudio`（可折叠文件夹栏、未关联/无标签/比例筛选、双图并排对比、右键菜单、灯箱 `S`/`C`/`F` 快捷键、实时监听刷新）、`CommandPalette`（纳入自由笔记与星标文件）、`WorkDetailPage` / `ComicDetailPage`（工作台关联入口）、`SettingsPage`（缓存与维护内新增独立笔记目录配置，保持 7 个分组）及 `App.tsx`（按需启停监听器 + `sessionStorage` 重载位置恢复）。
+
 ## 2026-11-16 公开发布 0.5.19
 
 `v0.5.19`（`f6a16c1e80197692eee9c25cdeb6991e03dfc865`）的 Windows x64 安装包与 Portable 由 GitHub Actions（Run `43854382521`）构建，两项产物均通过 GitHub 官方 Sigstore attestation 校验。经所有者通过加密密钥 U 盘离线签名后，已公开发布 `M2Shelf-Setup-0.5.19-x64.exe`（`393e04a642f4225a72017686927fe64fb9f9fc532f6edfec9d446d9195391784`，11,589,866 字节）、`M2Shelf-Portable-0.5.19-x64.zip`（`43df505130ae44fe5d1500c9839abf11d0242e9734264bcd8414daa200255e05`，15,408,722 字节）与 `latest.json`（`05cc893834380590716d754dc487f50cff9f384f141fdad226cc4e68fceaa8d5`，3,415 字节）至 `Undermori/M2Shelf` Release；公开链接重下并以随包 `M2ShelfUpdater.exe verify` 验签一致，`/releases/latest/download/latest.json` 返回 `0.5.19`，四语 README 与个人博客介绍文档已同步上线。

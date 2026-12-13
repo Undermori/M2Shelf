@@ -44,7 +44,7 @@ export function Sidebar({ page, roots, selectedRootId, loading, onNavigate, onSe
 
         <div className="nav-library-heading">
           <p className="nav-section-label">{t("sidebar.library")}</p>
-          <button aria-label={t("sidebar.addDirectory")} className="sidebar-add" onClick={onAddRoot} type="button"><Icon name="plus" /></button>
+          <button aria-label={t("sidebar.addDirectory")} title={t("sidebar.addDirectory")} className="sidebar-add" onClick={onAddRoot} type="button"><Icon name="plus" /></button>
         </div>
         <div className="root-list">
           {loading && roots.length === 0 && <p className="sidebar-muted">{t("sidebar.loading")}</p>}

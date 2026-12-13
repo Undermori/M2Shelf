@@ -23,6 +23,7 @@ export interface ComicPreview extends PageSize{url:string;cost:number;}
 type Task={index:number;resolve:(value:ComicPreview|undefined)=>void;reject:(reason:unknown)=>void};
 const MAX_BYTES=128*1024*1024;
 const MAX_ENTRIES=12;
+const BUSY_RETRY_DELAYS_MS=[25,60,120,220,380];
 /** Per-open-book binary/decoded LRU. No page data is stored in localStorage or on disk. */
 export class ComicPageCache{
   readonly sizes=new Map<number,PageSize>();
@@ -38,6 +39,8 @@ export class ComicPageCache{
   private protectedPages=new Set<number>();
   constructor(private bookId:number,private pages:ComicPage[],private changed:()=>void,private read=api.readComicPage){}
   peek(index:number){return this.entries.get(index);}
+  isPending(index:number){return this.pending.has(index);}
+  seedSize(index:number,size:PageSize){if(size.width>0&&size.height>0&&!this.sizes.has(index))this.sizes.set(index,size);}
   retain(indexes:ReadonlySet<number>){this.protectedPages=new Set(indexes);this.trim();}
   demand(indexes:ReadonlySet<number>){
     // Drop superseded speculative reads before they start; in-flight reads may finish.
@@ -53,14 +56,31 @@ export class ComicPageCache{
     const pending=this.pending.get(index);if(pending)return pending;
     const promise=new Promise<ComicPreview|undefined>((resolve,reject)=>{this.queue.push({index,resolve,reject});});
     this.pending.set(index,promise);
-    while(this.queue.length>MAX_ENTRIES){const task=this.queue.shift()!;this.pending.delete(task.index);task.resolve(undefined);}
+    while(this.queue.length>MAX_ENTRIES){
+      const dropIndex=this.queue.findIndex(item=>!this.protectedPages.has(item.index));
+      const task=dropIndex>=0?this.queue.splice(dropIndex,1)[0]:this.queue.shift()!;
+      this.pending.delete(task.index);task.resolve(undefined);
+    }
     this.pump();return promise;
   }
   private pump(){while(!this.disposed&&this.active<2&&this.queue.length){const task=this.queue.shift()!;this.active++;void this.fetch(task).finally(()=>{this.active--;this.pending.delete(task.index);this.pump();});}}
+  private async readWithBusyRetry(index:number):Promise<ArrayBuffer>{
+    for(let attempt=0;;attempt++){
+      try{return await this.read(this.bookId,index);}
+      catch(error){
+        const text=error instanceof Error?`${error.name}:${error.message}`:String(error);
+        if(!this.disposed&&text.includes('COMIC_READER_BUSY')&&attempt<BUSY_RETRY_DELAYS_MS.length){
+          await new Promise<void>(resolve=>setTimeout(resolve,BUSY_RETRY_DELAYS_MS[attempt]));
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
   private async fetch(task:Task){
     let url:string|undefined;
     try{
-      const bytes=await this.read(this.bookId,task.index);
+      const bytes=await this.readWithBusyRetry(task.index);
       if(this.disposed){task.resolve(undefined);return;}
       if(bytes.byteLength>64*1024*1024)throw new Error('COMIC_PAGE_LIMIT');
       // Native validation accepts supported image signatures, including mislabeled suffixes.
@@ -73,12 +93,14 @@ export class ComicPageCache{
       let cost=bytes.byteLength+width*height*4;
       // Preserve source dimensions for layout, but retain a display-sized preview.
       // Two large original pages should not fight over the entire decoded budget.
-      if(width*height>8_000_000){
-        const ratio=Math.sqrt(8_000_000/(width*height));const target=document.createElement('canvas');
+      if(width*height>12_000_000||width>16_384||height>16_384){
+        const ratio=Math.min(1,Math.sqrt(12_000_000/(width*height)),16_384/width,16_384/height);const target=document.createElement('canvas');
         target.width=Math.max(1,Math.round(width*ratio));target.height=Math.max(1,Math.round(height*ratio));
         const context=target.getContext('2d');if(!context)throw new Error('COMIC_IMAGE_INVALID');
         context.imageSmoothingEnabled=true;context.imageSmoothingQuality='high';context.drawImage(img,0,0,target.width,target.height);
-        const blob=await new Promise<Blob>((resolve,reject)=>target.toBlob(b=>b?resolve(b):reject(new Error('COMIC_IMAGE_INVALID')),'image/png'));
+        const encode=(mime:string,quality?:number)=>new Promise<Blob|null>(resolve=>target.toBlob(b=>resolve(b),mime,quality));
+        const blob=(await encode('image/webp',0.9))??(await encode('image/png'));
+        if(!blob)throw new Error('COMIC_IMAGE_INVALID');
         URL.revokeObjectURL(url);url=URL.createObjectURL(blob);cost=blob.size+target.width*target.height*4;target.width=0;target.height=0;img.src='';
         if(this.disposed){URL.revokeObjectURL(url);task.resolve(undefined);return;}
       }

@@ -27,4 +27,30 @@ describe('comic layout and bounded binary previews',()=>{
    await new Promise(resolve=>setTimeout(resolve,0));expect(read.mock.calls.map(call=>call[1])).toEqual([0,1,80,81]);
    cache.dispose();resolvers.slice(2).forEach(resolve=>resolve(new ArrayBuffer(1)));await Promise.all(latest);
  });
+ it('retries transient COMIC_READER_BUSY errors and drops unprotected queued tasks first',async()=>{
+  let attempts=0;
+  const read=vi.fn(async(_book:number,index:number)=>{
+   if(index===0&&attempts++<2)throw new Error('COMIC_READER_BUSY');
+   return new ArrayBuffer(8);
+  });
+  const cache=new ComicPageCache(1,Array.from({length:30},(_,i)=>({pageIndex:i,pageName:`${i}.png`})),vi.fn(),read);
+  cache.seedSize(0,{width:600,height:900});
+  expect(cache.sizes.get(0)).toEqual({width:600,height:900});
+  const loaded=await cache.load(0);
+  expect(loaded).toBeTruthy();
+  expect(attempts).toBe(3);
+
+  const resolvers:((v:ArrayBuffer)=>void)[]=[];
+  const slowRead=vi.fn(()=>new Promise<ArrayBuffer>(resolve=>resolvers.push(resolve)));
+  const queueCache=new ComicPageCache(2,Array.from({length:30},(_,i)=>({pageIndex:i,pageName:`${i}.png`})),vi.fn(),slowRead);
+  queueCache.retain(new Set([2,3,4]));
+  const pending=Array.from({length:16},(_,i)=>queueCache.load(i));
+  expect(queueCache.isPending(2)).toBe(true);
+  expect(queueCache.isPending(3)).toBe(true);
+  expect(queueCache.isPending(4)).toBe(true);
+  queueCache.dispose();
+  resolvers.forEach(r=>r(new ArrayBuffer(1)));
+  await Promise.all(pending);
+  cache.dispose();
+ });
 });

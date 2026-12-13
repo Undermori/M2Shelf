@@ -15,15 +15,16 @@ import {defaultComicReaderSettings} from '../types/comic';
 import {api} from '../lib/api';
 import {ComicPageCache,comicSpreads,readerKeyStep} from '../lib/comicReader';
 import {useI18n} from '../lib/i18n';
+import {workbenchV2Copy} from '../lib/workbenchV2Copy';
 import {errorMessage} from '../lib/format';
 import {Icon} from '../components/Icon';
 import {DocumentReaderPage} from './DocumentReaderPage';
 import type {ReaderMenuActions} from '../types/readerMenu';
 
 export function ComicReaderPage({bookId,initialPage,onBack,onProgress,onMenuActions,onNextBook,preferences,readingList}:{bookId:number;readingList?:readonly ComicBook[];initialPage?:number;onBack:()=>void;onProgress:()=>void;onMenuActions?:(actions:ReaderMenuActions|null)=>void;onNextBook?:(book:ComicBook,preferences:ReaderSessionPreferences)=>void;preferences?:ReaderSessionPreferences}){
- const {t}=useI18n();const [opened,setOpened]=useState<ComicOpenResult|null>(null);const [page,setPage]=useState(0);
+ const {t,language}=useI18n();const v2=workbenchV2Copy[language];const [opened,setOpened]=useState<ComicOpenResult|null>(null);const [page,setPage]=useState(0);
  const [settings,setSettings]=useState<ComicReaderSettings>(defaultComicReaderSettings);const [fit,setFit]=useState<'PAGE'|'WIDTH'|'NATIVE'>(preferences?.fit??'PAGE');const [zoom,setZoom]=useState(preferences?.zoom??1);const [background,setBackground]=useState(preferences?.background??'GRAY');
- const [revision,setRevision]=useState(0);const [error,setError]=useState('');const [panel,setPanel]=useState<'SETTINGS'|null>(null);const [bookmarks,setBookmarks]=useState<number[]>([]);const [bookmarkBusy,setBookmarkBusy]=useState(false);
+ const [revision,setRevision]=useState(0);const [error,setError]=useState('');const [exitFailed,setExitFailed]=useState(false);const [panel,setPanel]=useState<'SETTINGS'|null>(null);const [bookmarks,setBookmarks]=useState<number[]>([]);const [bookmarkBusy,setBookmarkBusy]=useState(false);
  const [overview,setOverview]=useState(false),[endSeen,setEndSeen]=useState(false),[endDismissed,setEndDismissed]=useState(false);
  const [viewport,setViewport]=useState({width:900,height:640,top:0});const [retry,setRetry]=useState(0);
  const viewportRef=useRef<HTMLDivElement>(null);const rootRef=useRef<HTMLElement>(null);const cacheRef=useRef<ComicPageCache|null>(null);const generation=useRef(0);const desiredScroll=useRef<number|null>(null);const anchor=useRef({index:0,offset:0});
@@ -71,10 +72,13 @@ export function ComicReaderPage({bookId,initialPage,onBack,onProgress,onMenuActi
    const token=generation.current;
    const demand=[...new Set([...shown,...preheat])];cache.demand(new Set(demand));
    // Demand pages precede speculative neighbors in the two-request queue.
-   for(const index of demand)void cache.load(index).catch(e=>{if(token===generation.current&&visiblePages.current.has(index))setError(String(e).includes('LIMIT')?t('comic.limit'):e instanceof Error&&e.name==='M2ShelfError'?errorMessage(e):t('comic.error'));});
- // Cache callbacks change revision; loading depends only on the requested window, not its completions.
+   for(const index of demand){
+    if(cache.peek(index)||cache.isPending(index))continue;
+    void cache.load(index).catch(e=>{if(token===generation.current&&visiblePages.current.has(index))setError(String(e).includes('LIMIT')?t('comic.limit'):e instanceof Error&&e.name==='M2ShelfError'?errorMessage(e):t('comic.error'));});
+   }
+ // Cache callbacks change revision; re-check so slots freed after queue pressure refill the active window.
  // eslint-disable-next-line react-hooks/exhaustive-deps
- },[cache,count,page,shownKey,paged,visibleStart,visibleEnd,t]);
+ },[cache,count,page,shownKey,paged,visibleStart,visibleEnd,revision,t]);
  useLayoutEffect(()=>{
    if(paged||!count||!viewportRef.current)return;
    const target=desiredScroll.current;
@@ -107,7 +111,8 @@ export function ComicReaderPage({bookId,initialPage,onBack,onProgress,onMenuActi
  },[canSequenceNext,reachedEnd,paged,viewport.height,cache,page,count,settings.layout,settings.widePageAlone,jump]);
  const toggleBookmark=useCallback(async()=>{if(bookmarkBusy||!cache?.peek(page))return;setBookmarkBusy(true);const token=generation.current;try{const result=await (bookmarks.includes(page)?api.removeComicBookmark(bookId,page,opened?.book.revision):api.addComicBookmark(bookId,page,opened?.book.revision));if(token===generation.current)setBookmarks(result);}catch(e){if(token===generation.current)setError(errorMessage(e));}finally{if(token===generation.current)setBookmarkBusy(false);}},[bookId,bookmarks,page,bookmarkBusy,cache]);
  const fullscreen=useCallback(async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await (rootRef.current?.closest<HTMLElement>(".reader-session")??rootRef.current)?.requestFullscreen();}catch(e){setError(errorMessage(e));}},[]);
- const exit=useCallback(async()=>{await flush();if(document.fullscreenElement)await document.exitFullscreen().catch(()=>undefined);onBack();},[flush,onBack]);
+ const exit=useCallback(async()=>{const saved=await flush();if(!alive.current)return;if(!saved){setExitFailed(true);return;}setExitFailed(false);if(document.fullscreenElement)await document.exitFullscreen().catch(()=>undefined);onBack();},[flush,onBack]);
+ const forceExit=useCallback(async()=>{setExitFailed(false);if(document.fullscreenElement)await document.exitFullscreen().catch(()=>undefined);onBack();},[onBack]);
  useEffect(()=>{if(!opened||opened.book.documentFormat)return;onMenuActions?.({previous:()=>void turn(-1),next:()=>void turn(1),fullscreen:()=>void fullscreen(),bookmark:()=>void toggleBookmark(),canPrevious:!!count&&(!paged||page>0),canNext:canTurnNext,canBookmark:!bookmarkBusy&&!!cache?.peek(page)});},[opened,onMenuActions,turn,fullscreen,toggleBookmark,count,paged,page,spreadIndex,spreads.length,bookmarkBusy,cache,revision,canSequenceNext,canTurnNext]);
  useEffect(()=>()=>onMenuActions?.(null),[onMenuActions]);
  useEffect(()=>{const key=(event:KeyboardEvent)=>{
@@ -143,6 +148,7 @@ export function ComicReaderPage({bookId,initialPage,onBack,onProgress,onMenuActi
  {paged?<div className={`reader-spread spread-${visual.length}`} style={{width:Math.max(viewport.width,pageFrames.reduce((sum,frame)=>sum+frame.width,0)),height:Math.max(viewport.height,...pageFrames.map(frame=>frame.height))}}>{pageFrames.map(({index,width,height})=>{const entry=cache?.peek(index);return <figure key={index} style={{width,height}}>{entry?<img src={entry.url} alt={t('comic.progress',{page:index+1,count})} style={{width,height}}/>:<span>{t('comic.loading')}</span>}</figure>;})}</div>:<div className={`reader-scroll-pages ${settings.mode==='WEBTOON'?'is-webtoon':''}`} style={{height:offsets[count]??0,minWidth:fit==='NATIVE'?Math.max(viewport.width,...shown.map(i=>(cache?.sizes.get(i)?.width??0)*zoom)):viewport.width*zoom}}>{shown.map(index=>{const entry=cache?.peek(index);return <figure key={index} style={{top:offsets[index],height:offsets[index+1]-offsets[index]}}>{entry&&<img src={entry.url} alt={t('comic.progress',{page:index+1,count})} style={{height:'100%',width:fit==='NATIVE'?entry.width*zoom:undefined}}/>}</figure>;})}</div>}
  </div>
  {error&&<div className="reader-error" role="alert"><p>{error}</p><button className="button secondary" onClick={()=>{void flush();setRetry(v=>v+1);}} type="button">{t('comic.retry')}</button></div>}
+ {exitFailed&&<div className="reader-error reader-exit-guard" role="alert"><p>{v2.readerExitSaveFailed}</p><div className="wb-unsaved-actions"><button className="button primary" type="button" onClick={()=>void exit()}>{v2.readerRetryExit}</button><button className="button ghost" type="button" onClick={()=>void forceExit()}>{v2.readerForceLeave}</button></div></div>}
 
  {panel&&<aside className="reader-panel" aria-label={t('comic.controls')}><div className="reader-panel-heading"><strong>{t('comic.controls')}</strong><button className="icon-button" aria-label={t('comic.close')} onClick={()=>setPanel(null)} type="button"><Icon name="close"/></button></div><PrivateNote target={{kind:'BOOK',id:bookId}}/><CoverButton target={{kind:'BOOK',id:bookId}}/>
  <>

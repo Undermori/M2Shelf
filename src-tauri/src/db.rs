@@ -256,6 +256,10 @@ impl Database {
                 38_i64,
                 include_str!("../migrations/0038_workspace_files_and_mpv_shots.sql"),
             ),
+            (
+                39_i64,
+                include_str!("../migrations/0039_workbench_studio_v2.sql"),
+            ),
         ];
         let reclassification_needed: bool = connection
             .query_row(
@@ -841,11 +845,12 @@ impl Database {
         })
     }
 
-    /// Records a successfully launched video against its owning Node. Repeated playback keeps
-    /// one history row and advances both its timestamp and count atomically.
+    /// Records a successfully launched video against its logical owning Node so supplementary
+    /// child folders (SPs/CDs/Extras) always roll up to their parent work in history and recent.
     pub fn record_node_watched(&self, node_id: i64) -> AppResult<()> {
         let mut connection = self.connect()?;
         let connection = connection.transaction().map_err(db_error)?;
+        let owner = resolve_video_owner_conn(&connection, node_id)?;
         connection
             .execute(
                 "INSERT INTO watch_history(node_id,last_watched_at,watch_count)
@@ -853,10 +858,10 @@ impl Database {
                  ON CONFLICT(node_id) DO UPDATE SET
                     last_watched_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
                     watch_count=watch_history.watch_count+1",
-                [node_id],
+                [owner],
             )
             .map_err(db_error)?;
-        crate::collection::record_recent(&connection, crate::collection::Target::Node(node_id))?;
+        crate::collection::record_recent(&connection, crate::collection::Target::Node(owner))?;
         connection.commit().map_err(db_error)
     }
 
@@ -887,7 +892,8 @@ impl Database {
 
         if records.is_empty() { return Ok(Vec::new()); }
         let hidden=hidden_node_ids_conn(connection)?;
-        let records=records.into_iter().filter(|(id,_,_)|!hidden.contains(id)).collect::<Vec<_>>();
+        let records=collapse_recent_video_owners_conn(connection,records,&hidden)?;
+        if records.is_empty() { return Ok(Vec::new()); }
         let ids=records.iter().map(|(id,_,_)|*id).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
         let mut nodes=load_node_rows_by_ids_conn(connection,&ids)?;
         hydrate_nodes_metadata_conn(connection,&mut nodes)?;
@@ -941,7 +947,8 @@ impl Database {
                 .map_err(db_error)?;
             rows
         };
-
+        let hidden=hidden_node_ids_conn(connection)?;
+        let records=collapse_recent_video_owners_conn(connection,records,&hidden)?;
         let mut entries=records
             .into_iter()
             .filter(|(node_id, _, _)| ensure_node_visible_conn(connection, *node_id).is_ok())
@@ -2545,6 +2552,10 @@ impl Database {
             all_resources_flattened: values
                 .get("all_resources_flattened")
                 .is_some_and(|value| value == "true"),
+            series_cover_mode: values
+                .get("series_cover_mode")
+                .map(|value| crate::models::SeriesCoverMode::from_db(value))
+                .unwrap_or_default(),
         })
     }
 
@@ -2761,6 +2772,10 @@ impl Database {
             (
                 "all_resources_flattened",
                 settings.all_resources_flattened.to_string(),
+            ),
+            (
+                "series_cover_mode",
+                settings.series_cover_mode.as_db().to_string(),
             ),
         ];
         for (key, value) in values {
@@ -3254,6 +3269,7 @@ pub(crate) fn get_node_conn(connection: &Connection, node_id: i64) -> AppResult<
     crate::tmdb::hydrate(connection, std::slice::from_mut(&mut node))?;
     node.user_tags = list_node_tags_conn(connection, node.id)?;
     hydrate_file_modified_times_conn(connection, std::slice::from_mut(&mut node))?;
+    hydrate_series_metadata_conn(connection, std::slice::from_mut(&mut node))?;
     Ok(node)
 }
 
@@ -3345,6 +3361,9 @@ fn filter_missing_bound_cover_candidates(
 pub(crate) fn node_from_row(row: &Row<'_>) -> rusqlite::Result<MediaNode> {
     Ok(MediaNode {
         card_progress: None,
+        series_cover_node_ids: Vec::new(),
+        series_release_date: None,
+        series_subject_type: None,
         tmdb_binding: None,
         media_kind: LibraryMediaKind::from_db(&row.get::<_, String>(16)?),
         direct_comic_book_count: row.get(17)?,
@@ -3521,7 +3540,220 @@ pub(crate) fn hydrate_nodes_metadata_conn(
         return Ok(());
     }
     hydrate_file_modified_times_conn(connection, nodes)?;
-    hydrate_node_labels_conn(connection, nodes)
+    hydrate_node_labels_conn(connection, nodes)?;
+    hydrate_series_metadata_conn(connection, nodes)
+}
+
+fn resolve_video_owner_conn(connection: &Connection, node_id: i64) -> AppResult<i64> {
+    let info: Option<(i64, String)> = connection
+        .query_row(
+            "SELECT n.library_root_id, r.media_kind FROM nodes n JOIN library_roots r ON r.id=n.library_root_id WHERE n.id=?1",
+            [node_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let Some((root_id, media_kind)) = info else {
+        return Ok(node_id);
+    };
+    if media_kind != "VIDEO" {
+        return Ok(node_id);
+    }
+    let index = crate::logical_works::LogicalWorkIndex::load_for_root_detail(connection, root_id)?;
+    Ok(index.owners.get(&node_id).copied().unwrap_or(node_id))
+}
+
+fn collapse_recent_video_owners_conn(
+    connection: &Connection,
+    records: Vec<(i64, String, Option<i64>)>,
+    hidden: &std::collections::HashSet<i64>,
+) -> AppResult<Vec<(i64, String, Option<i64>)>> {
+    let mut root_indexes: HashMap<i64, crate::logical_works::LogicalWorkIndex> = HashMap::new();
+    let mut seen: std::collections::HashSet<(Option<i64>, i64)> = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(records.len());
+    for (node_id, opened_at, book_id) in records {
+        if hidden.contains(&node_id) {
+            continue;
+        }
+        let target_id = if book_id.is_none() {
+            let info: Option<(i64, String)> = connection
+                .query_row(
+                    "SELECT n.library_root_id, r.media_kind FROM nodes n JOIN library_roots r ON r.id=n.library_root_id WHERE n.id=?1",
+                    [node_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some((root_id, _media_kind)) = info.filter(|(_, k)| k == "VIDEO") {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    root_indexes.entry(root_id)
+                {
+                    let loaded = crate::logical_works::LogicalWorkIndex::load_for_root_detail(
+                        connection, root_id,
+                    )?;
+                    entry.insert(loaded);
+                }
+                root_indexes
+                    .get(&root_id)
+                    .and_then(|idx| idx.owners.get(&node_id).copied())
+                    .unwrap_or(node_id)
+            } else {
+                node_id
+            }
+        } else {
+            node_id
+        };
+        if hidden.contains(&target_id) {
+            continue;
+        }
+        if seen.insert((book_id, target_id)) {
+            out.push((target_id, opened_at, book_id));
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn hydrate_series_metadata_conn(
+    connection: &Connection,
+    nodes: &mut [MediaNode],
+) -> AppResult<()> {
+    let container_positions = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.node_type == NodeType::Container && !n.media_kind.is_book())
+        .map(|(index, n)| (n.id, index))
+        .collect::<HashMap<_, _>>();
+    if container_positions.is_empty() {
+        return Ok(());
+    }
+    for &idx in container_positions.values() {
+        nodes[idx].series_cover_node_ids.clear();
+        nodes[idx].series_release_date = None;
+        nodes[idx].series_subject_type = None;
+    }
+    let container_ids = container_positions.keys().copied().collect::<Vec<_>>();
+    type ChildRow = (
+        i64,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        i64,
+    );
+    let mut grouped: HashMap<i64, Vec<ChildRow>> = HashMap::new();
+    for chunk in container_ids.chunks(NODE_METADATA_CHUNK_SIZE) {
+        let placeholders = sql_placeholders(chunk.len());
+        let sql = format!(
+            "WITH RECURSIVE sub(container_id, node_id, node_type, has_own_cover, depth) AS (
+                SELECT id, id, node_type, 0, 0 FROM nodes WHERE id IN ({placeholders})
+                UNION ALL
+                SELECT s.container_id, n.id, n.node_type,
+                       CASE
+                         WHEN n.cover_source = 'MANUAL' AND n.cover_cache_path IS NOT NULL THEN 1
+                         WHEN n.cover_cache_path IS NOT NULL THEN 1
+                         WHEN EXISTS(SELECT 1 FROM tmdb_movie_bindings t0 WHERE t0.node_id = n.id AND t0.active = 1 AND t0.cover_cache_path IS NOT NULL) THEN 1
+                         ELSE 0
+                       END,
+                       s.depth + 1
+                FROM sub s
+                JOIN nodes n ON n.parent_node_id = s.node_id
+                WHERE (s.depth = 0 OR (s.node_type = 'CONTAINER' AND s.has_own_cover = 0))
+                  AND s.depth < 3
+                  AND n.node_type <> 'IGNORED'
+                  AND lower(n.folder_name) NOT IN ('cds','cd','sps','sp','specials','scans','scan','extras','bonus','特典映像','特典','menu','menus')
+            )
+            SELECT s.container_id, n.id, n.folder_name,
+                   CASE
+                     WHEN n.cover_source = 'MANUAL' THEN n.cover_cache_path
+                     ELSE COALESCE(CASE WHEN t.active = 1 THEN t.cover_cache_path ELSE NULL END, n.cover_cache_path)
+                   END AS cover_path,
+                   b.provider_date,
+                   CASE WHEN t.active = 1 THEN t.payload_json ELSE NULL END AS tmdb_payload,
+                   CASE WHEN t.active = 1 THEN 6 ELSE b.provider_subject_type END AS subject_type,
+                   s.depth
+            FROM sub s
+            JOIN nodes n ON n.id = s.node_id
+            LEFT JOIN metadata_bindings b ON b.node_id = n.id AND b.provider = 'BANGUMI'
+            LEFT JOIN tmdb_movie_bindings t ON t.node_id = n.id AND t.active = 1
+            WHERE s.depth > 0
+              AND (n.node_type IN ('WORK', 'AUTO_WORK') OR n.cover_cache_path IS NOT NULL OR (t.active = 1 AND t.cover_cache_path IS NOT NULL))"
+        );
+        let mut statement = connection.prepare(&sql).map_err(db_error)?;
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                let bgm_date: Option<String> = row.get(4)?;
+                let tmdb_payload: Option<String> = row.get(5)?;
+                let tmdb_date = tmdb_payload
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+                    .and_then(|value| {
+                        value
+                            .get("releaseDate")
+                            .and_then(|d| d.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    });
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    tmdb_date.or(bgm_date),
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, i64>(7)?,
+                ))
+            })
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        for row in rows {
+            grouped.entry(row.0).or_default().push(row);
+        }
+    }
+    for (container_id, mut children) in grouped {
+        let Some(&idx) = container_positions.get(&container_id) else {
+            continue;
+        };
+        children.sort_by(|a, b| {
+            a.6.cmp(&b.6)
+                .then_with(|| a.4.is_none().cmp(&b.4.is_none()))
+                .then_with(|| a.4.cmp(&b.4))
+                .then_with(|| natural_cmp(&a.2, &b.2))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let earliest = children
+            .iter()
+            .filter_map(|r| r.4.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .min()
+            .map(str::to_string);
+        nodes[idx].series_release_date = earliest;
+        let subject_types = children
+            .iter()
+            .filter_map(|r| r.5)
+            .collect::<std::collections::HashSet<_>>();
+        if subject_types.len() == 1 {
+            nodes[idx].series_subject_type = subject_types.into_iter().next();
+        }
+        let mut seen_covers = std::collections::HashSet::new();
+        for (_, child_id, _, cover_path, _, _, _) in children {
+            let Some(path) = cover_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if seen_covers.insert(path.to_lowercase()) {
+                nodes[idx].series_cover_node_ids.push(child_id);
+                if nodes[idx].series_cover_node_ids.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Ownership needs bindings/tags, but not a recursive activity query for every graph node.
@@ -5001,6 +5233,21 @@ mod tests {
         let preferences = database.get_collection_sort_preferences().unwrap();
         assert_eq!(preferences.all, CollectionSort::WatchedDesc);
         assert_eq!(preferences.browse, CollectionSort::WatchedAsc);
+        database
+            .update_collection_sort_preference(
+                CollectionSortScope::All,
+                CollectionSort::ReleaseDesc,
+            )
+            .unwrap();
+        database
+            .update_collection_sort_preference(
+                CollectionSortScope::Browse,
+                CollectionSort::ReleaseAsc,
+            )
+            .unwrap();
+        let preferences = database.get_collection_sort_preferences().unwrap();
+        assert_eq!(preferences.all, CollectionSort::ReleaseDesc);
+        assert_eq!(preferences.browse, CollectionSort::ReleaseAsc);
     }
 
     #[test]
@@ -5146,7 +5393,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(versions, 38);
+        assert_eq!(versions, 39);
         connection
             .prepare("SELECT library_root_id,snapshot_json FROM library_scan_snapshots")
             .unwrap();
@@ -6814,6 +7061,7 @@ mod tests {
             auto_check_updates: false,
             auto_scan_on_startup: false,
             all_resources_flattened: true,
+            series_cover_mode: crate::models::SeriesCoverMode::First,
         };
         database.update_settings(&updated, &default_cache).unwrap();
         let reopened = Database::new(database_path)
@@ -6824,6 +7072,10 @@ mod tests {
         assert!(!reopened.auto_check_updates);
         assert!(!reopened.auto_scan_on_startup);
         assert!(reopened.all_resources_flattened);
+        assert_eq!(
+            reopened.series_cover_mode,
+            crate::models::SeriesCoverMode::First
+        );
         let mut legacy_json = serde_json::to_value(&reopened).unwrap();
         legacy_json
             .as_object_mut()
@@ -6861,6 +7113,8 @@ mod tests {
         let expected = WindowSize {
             width: 1_440,
             height: 900,
+            x: None,
+            y: None,
         };
         database.save_window_size(expected).unwrap();
         assert_eq!(database.get_window_size().unwrap(), Some(expected));
@@ -6884,6 +7138,8 @@ mod tests {
             .save_window_size(WindowSize {
                 width: 1,
                 height: 1,
+                x: None,
+                y: None,
             })
             .is_err());
     }
@@ -7135,5 +7391,141 @@ mod tests {
         assert_eq!(cover.as_deref(), Some(cache_path.as_path()));
         assert_eq!(roots, vec![root_path]);
         assert!(database.cover_read_context(i64::MAX).is_err());
+    }
+
+    #[test]
+    fn recent_video_watch_collapses_sp_subfolder_to_owner() {
+        let temp = test_temp_dir();
+        let root_path = temp.path().join("anime");
+        let work_path = root_path.join("Dungeon Meshi");
+        let sp_path = work_path.join("SPs");
+        std::fs::create_dir_all(&sp_path).unwrap();
+        let database = Database::new(temp.path().join("recent-sp.db"));
+        database.migrate().unwrap();
+        let root = database.add_root(&root_path, None).unwrap();
+        let connection = database.connect().unwrap();
+        connection
+            .execute(
+                "INSERT INTO nodes(library_root_id,absolute_path,folder_name,display_name,node_type,direct_video_count,total_video_count)
+                 VALUES(?1,?2,'Dungeon Meshi','Dungeon Meshi','AUTO_WORK',1,2)",
+                params![root.id, work_path.to_string_lossy()],
+            )
+            .unwrap();
+        let work_id = connection.last_insert_rowid();
+        connection
+            .execute(
+                "INSERT INTO nodes(library_root_id,parent_node_id,absolute_path,folder_name,display_name,node_type,direct_video_count,total_video_count)
+                 VALUES(?1,?2,?3,'SPs','SPs','AUTO_WORK',1,1)",
+                params![root.id, work_id, sp_path.to_string_lossy()],
+            )
+            .unwrap();
+        let sp_id = connection.last_insert_rowid();
+        connection
+            .execute(
+                "INSERT INTO media_files(node_id,absolute_path,file_name,extension,file_size,modified_at)
+                 VALUES(?1,?2,'EP01.mkv','.mkv',100,'2026-01-01T00:00:00Z'),(?3,?4,'PV01.mkv','.mkv',50,'2026-01-01T00:00:00Z')",
+                params![
+                    work_id,
+                    work_path.join("EP01.mkv").to_string_lossy(),
+                    sp_id,
+                    sp_path.join("PV01.mkv").to_string_lossy()
+                ],
+            )
+            .unwrap();
+        drop(connection);
+
+        // Recording playback on SPs should automatically resolve to the parent work.
+        database.record_node_watched(sp_id).unwrap();
+        let recent = database.list_recently_watched().unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].node.id, work_id);
+
+        // Even if legacy dirty rows exist directly on SPs, read-side deduplication collapses them.
+        let connection = database.connect().unwrap();
+        connection
+            .execute(
+                "INSERT INTO recent_activity(kind,node_id,opened_at) VALUES('NODE',?1,'2099-01-01T00:00:00Z')",
+                params![sp_id],
+            )
+            .unwrap();
+        drop(connection);
+        let collapsed = database.list_recently_watched().unwrap();
+        let reference = database.list_recently_watched_reference().unwrap();
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0].node.id, work_id);
+        assert_eq!(reference.len(), 1);
+        assert_eq!(reference[0].node.id, work_id);
+    }
+
+    #[test]
+    fn hydrate_series_metadata_collects_child_covers_and_earliest_date() {
+        let temp = test_temp_dir();
+        let root_path = temp.path().join("anime");
+        let series_path = root_path.join("BanG Dream!");
+        let s1_path = series_path.join("01 [2023 TV] MyGO");
+        let s2_path = series_path.join("02 [2025 TV] Ave Mujica");
+        std::fs::create_dir_all(&s1_path).unwrap();
+        std::fs::create_dir_all(&s2_path).unwrap();
+        let database = Database::new(temp.path().join("series-meta.db"));
+        database.migrate().unwrap();
+        let root = database.add_root(&root_path, None).unwrap();
+        let connection = database.connect().unwrap();
+        connection
+            .execute(
+                "INSERT INTO nodes(library_root_id,absolute_path,folder_name,display_name,node_type,child_media_branch_count,total_video_count)
+                 VALUES(?1,?2,'BanG Dream!','BanG Dream!','CONTAINER',2,2)",
+                params![root.id, series_path.to_string_lossy()],
+            )
+            .unwrap();
+        let series_id = connection.last_insert_rowid();
+        connection
+            .execute(
+                "INSERT INTO nodes(library_root_id,parent_node_id,absolute_path,folder_name,display_name,node_type,cover_source,cover_cache_path,direct_video_count,total_video_count)
+                 VALUES(?1,?2,?3,'02 [2025 TV] Ave Mujica','Ave Mujica','AUTO_WORK','BANGUMI','X:/covers/2.jpg',1,1)",
+                params![root.id, series_id, s2_path.to_string_lossy()],
+            )
+            .unwrap();
+        let s2_id = connection.last_insert_rowid();
+        connection
+            .execute(
+                "INSERT INTO nodes(library_root_id,parent_node_id,absolute_path,folder_name,display_name,node_type,cover_source,cover_cache_path,direct_video_count,total_video_count)
+                 VALUES(?1,?2,?3,'01 [2023 TV] MyGO','MyGO','AUTO_WORK','BANGUMI','X:/covers/1.jpg',1,1)",
+                params![root.id, series_id, s1_path.to_string_lossy()],
+            )
+            .unwrap();
+        let s1_id = connection.last_insert_rowid();
+        connection
+            .execute(
+                "INSERT INTO metadata_bindings(node_id,provider,provider_subject_id,provider_subject_type,provider_title,provider_date)
+                 VALUES(?1,'BANGUMI',428735,2,'MyGO','2023-06-29'),
+                       (?2,'BANGUMI',454684,2,'Ave Mujica','2025-01-02')",
+                params![s1_id, s2_id],
+            )
+            .unwrap();
+        // A misbound album inside a work's CDs subfolder must never leak into the parent series collage.
+        let cds_path = s1_path.join("CDs");
+        let album_path = cds_path.join("Official Album");
+        std::fs::create_dir_all(&album_path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO nodes(library_root_id,parent_node_id,absolute_path,folder_name,display_name,node_type)
+                 VALUES(?1,?2,?3,'CDs','CDs','CONTAINER')",
+                params![root.id, s1_id, cds_path.to_string_lossy()],
+            )
+            .unwrap();
+        let cds_id = connection.last_insert_rowid();
+        connection
+            .execute(
+                "INSERT INTO nodes(library_root_id,parent_node_id,absolute_path,folder_name,display_name,node_type,cover_source,cover_cache_path,direct_video_count,total_video_count)
+                 VALUES(?1,?2,?3,'Official Album','Official Album','AUTO_WORK','BANGUMI','X:/covers/wrong-mv.jpg',1,1)",
+                params![root.id, cds_id, album_path.to_string_lossy()],
+            )
+            .unwrap();
+        drop(connection);
+
+        let hydrated = database.get_node(series_id).unwrap();
+        assert_eq!(hydrated.series_cover_node_ids, vec![s1_id, s2_id]);
+        assert_eq!(hydrated.series_release_date.as_deref(), Some("2023-06-29"));
+        assert_eq!(hydrated.series_subject_type, Some(2));
     }
 }

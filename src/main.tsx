@@ -1,4 +1,4 @@
-import {PrivateNotesLifecycle} from './components/PrivateNote';
+import {NotesLifecycle} from './components/NotesLifecycle';
 import {CollectionStateProvider} from './lib/collectionState';
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
@@ -18,7 +18,7 @@ createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <I18nProvider>
       <AppSettingsProvider>
-      <CollectionStateProvider><PrivateNotesLifecycle/><App /></CollectionStateProvider>
+      <CollectionStateProvider><NotesLifecycle/><App /></CollectionStateProvider>
       </AppSettingsProvider>
     </I18nProvider>
   </StrictMode>,

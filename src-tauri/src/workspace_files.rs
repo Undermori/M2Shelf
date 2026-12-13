@@ -5,11 +5,12 @@ use crate::{
     db::{AppResult, Database},
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs,
-    io::{Cursor, Read},
+    io::{Cursor, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
     sync::{Condvar, Mutex},
     time::{Duration, Instant},
@@ -17,7 +18,13 @@ use std::{
 
 const MAX_FOLDERS: i64 = 128;
 const MAX_ENTRIES: usize = 20_000;
+const MAX_RECURSIVE_ENTRIES: usize = 5_000;
+const MAX_RECURSIVE_DEPTH: usize = 8;
 const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PSD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PDF_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PDF_RANGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TEXT_PREVIEW_BYTES: usize = 128 * 1024;
 static READS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 struct Permit;
 impl Permit {
@@ -54,16 +61,79 @@ pub struct WorkspaceFolder {
     pub node_id: Option<i64>,
     pub created_at: String,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceEntry {
+    pub folder_id: i64,
+    pub folder_alias: String,
     pub relative_path: String,
+    pub parent_dir: String,
     pub file_name: String,
     pub extension: String,
     pub file_size: u64,
     pub modified_at: String,
     pub kind: String,
     pub can_open_default: bool,
+    pub revision: String,
+    pub starred: bool,
+    pub note: String,
+    pub tags: Vec<String>,
+    pub meta_updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FileMetaRow {
+    starred: bool,
+    note: String,
+    tags: Vec<String>,
+    updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileMeta {
+    pub folder_id: i64,
+    pub relative_path: String,
+    pub starred: bool,
+    pub note: String,
+    pub tags: Vec<String>,
+    pub meta_updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTextPreview {
+    pub text: String,
+    pub encoding: String,
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFilePreviewInfo {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub psd: Option<crate::psd_preview::PsdInfo>,
+    pub starred: bool,
+    pub note: String,
+    pub tags: Vec<String>,
+    pub meta_updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceStarTarget {
+    pub folder_id: i64,
+    pub relative_path: String,
+    pub expected_meta_updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDragItem {
+    pub folder_id: i64,
+    pub relative_path: String,
     pub revision: String,
 }
 #[derive(Debug, Serialize)]
@@ -472,6 +542,255 @@ fn registered_root(db: &Database, id: i64) -> AppResult<(WorkspaceFolder, PathBu
     let root = safe_root(db, Path::new(&f.path))?;
     Ok((f, root))
 }
+fn load_folder_meta(c: &Connection, folder_id: i64) -> AppResult<HashMap<String, FileMetaRow>> {
+    let mut stmt = sql(c.prepare(
+        "SELECT lower(relative_path), starred, note, tags, updated_at FROM workspace_file_meta WHERE folder_id=?1",
+    ))?;
+    let rows = sql(stmt.query_map([folder_id], |r| {
+        let key: String = r.get(0)?;
+        let starred: i64 = r.get(1)?;
+        let note: String = r.get(2)?;
+        let tags_raw: String = r.get(3)?;
+        let updated_at: Option<String> = r.get(4)?;
+        let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+        Ok((
+            key,
+            FileMetaRow {
+                starred: starred != 0,
+                note,
+                tags,
+                updated_at,
+            },
+        ))
+    }))?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (k, v) = sql(row)?;
+        map.insert(k, v);
+    }
+    Ok(map)
+}
+
+fn load_single_meta(c: &Connection, folder_id: i64, relative: &str) -> AppResult<FileMetaRow> {
+    let row = sql(c
+        .query_row(
+            "SELECT starred, note, tags, updated_at FROM workspace_file_meta WHERE folder_id=?1 AND relative_path=?2 COLLATE NOCASE",
+            params![folder_id, relative],
+            |r| {
+                let starred: i64 = r.get(0)?;
+                let note: String = r.get(1)?;
+                let tags_raw: String = r.get(2)?;
+                let updated_at: Option<String> = r.get(3)?;
+                Ok(FileMetaRow {
+                    starred: starred != 0,
+                    note,
+                    tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
+                    updated_at,
+                })
+            },
+        )
+        .optional())?;
+    Ok(row.unwrap_or_default())
+}
+
+fn clean_file_tags(tags: Vec<String>) -> AppResult<Vec<String>> {
+    let mut out = Vec::new();
+    let mut total_chars = 0usize;
+    for raw in tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let len = trimmed.chars().count();
+        if len > 60 || trimmed.contains('\0') {
+            return Err("WORKSPACE_LIMIT".into());
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            total_chars += len;
+            if out.len() >= 20 || total_chars > 800 {
+                return Err("WORKSPACE_LIMIT".into());
+            }
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn next_meta_stamp(previous: Option<&str>) -> String {
+    let mut now = chrono::Utc::now();
+    let candidate = now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    if previous == Some(candidate.as_str()) {
+        now += chrono::Duration::nanoseconds(1);
+        return now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    }
+    candidate
+}
+
+pub fn update_file_meta(
+    db: &Database,
+    folder_id: i64,
+    relative_path: String,
+    starred: bool,
+    note: String,
+    tags: Vec<String>,
+    expected_meta_updated_at: Option<String>,
+) -> AppResult<WorkspaceFileMeta> {
+    let (_, root) = registered_root(db, folder_id)?;
+    let normalized = relative_parts(&relative_path, false)?.join("/");
+    let _ = safe_any_path(&root, &normalized)?;
+    text_limit(&note, 4000)?;
+    let cleaned_tags = clean_file_tags(tags)?;
+    let tags_json = serde_json::to_string(&cleaned_tags).map_err(|_| "WORKSPACE_LIMIT")?;
+    let mut c = db.connect()?;
+    let tx = sql(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+    let existing = load_single_meta(&tx, folder_id, &normalized)?;
+    if let Some(ref expected) = expected_meta_updated_at {
+        if existing.updated_at.as_deref().unwrap_or("") != expected.as_str() {
+            return Err("WORKSPACE_META_CONFLICT".into());
+        }
+    }
+    let meta_updated_at = if !starred && note.trim().is_empty() && cleaned_tags.is_empty() {
+        sql(tx.execute(
+            "DELETE FROM workspace_file_meta WHERE folder_id=?1 AND relative_path=?2 COLLATE NOCASE",
+            params![folder_id, normalized],
+        ))?;
+        None
+    } else {
+        let stamp = next_meta_stamp(existing.updated_at.as_deref());
+        sql(tx.execute(
+            "INSERT INTO workspace_file_meta(folder_id, relative_path, starred, note, tags, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(folder_id, relative_path) DO UPDATE SET
+               starred=excluded.starred,
+               note=excluded.note,
+               tags=excluded.tags,
+               updated_at=excluded.updated_at",
+            params![folder_id, normalized, i64::from(starred), note, tags_json, stamp],
+        ))?;
+        Some(stamp)
+    };
+    sql(tx.commit())?;
+    Ok(WorkspaceFileMeta {
+        folder_id,
+        relative_path: normalized,
+        starred,
+        note,
+        tags: cleaned_tags,
+        meta_updated_at,
+    })
+}
+
+pub fn batch_update_starred(
+    db: &Database,
+    items: Vec<WorkspaceStarTarget>,
+    starred: bool,
+) -> AppResult<Vec<WorkspaceFileMeta>> {
+    if items.len() > 200 {
+        return Err("WORKSPACE_LIMIT".into());
+    }
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut c = db.connect()?;
+    let tx = sql(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+    let mut root_cache: HashMap<i64, PathBuf> = HashMap::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let root = if let Some(cached) = root_cache.get(&item.folder_id) {
+            cached.clone()
+        } else {
+            let f = folder(&tx, item.folder_id)?;
+            let r = safe_root(db, Path::new(&f.path))?;
+            root_cache.insert(item.folder_id, r.clone());
+            r
+        };
+        let normalized = relative_parts(&item.relative_path, false)?.join("/");
+        let _ = safe_any_path(&root, &normalized)?;
+        let existing = load_single_meta(&tx, item.folder_id, &normalized)?;
+        if let Some(ref expected) = item.expected_meta_updated_at {
+            if existing.updated_at.as_deref().unwrap_or("") != expected.as_str() {
+                return Err("WORKSPACE_META_CONFLICT".into());
+            }
+        }
+        let tags_json = serde_json::to_string(&existing.tags).map_err(|_| "WORKSPACE_LIMIT")?;
+        let meta_updated_at = if !starred
+            && existing.note.trim().is_empty()
+            && existing.tags.is_empty()
+        {
+            sql(tx.execute(
+                "DELETE FROM workspace_file_meta WHERE folder_id=?1 AND relative_path=?2 COLLATE NOCASE",
+                params![item.folder_id, normalized],
+            ))?;
+            None
+        } else {
+            let stamp = next_meta_stamp(existing.updated_at.as_deref());
+            sql(tx.execute(
+                "INSERT INTO workspace_file_meta(folder_id, relative_path, starred, note, tags, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(folder_id, relative_path) DO UPDATE SET
+                   starred=excluded.starred,
+                   note=excluded.note,
+                   tags=excluded.tags,
+                   updated_at=excluded.updated_at",
+                params![item.folder_id, normalized, i64::from(starred), existing.note, tags_json, stamp],
+            ))?;
+            Some(stamp)
+        };
+        out.push(WorkspaceFileMeta {
+            folder_id: item.folder_id,
+            relative_path: normalized,
+            starred,
+            note: existing.note,
+            tags: existing.tags,
+            meta_updated_at,
+        });
+    }
+    sql(tx.commit())?;
+    Ok(out)
+}
+
+fn sort_entries(entries: &mut [WorkspaceEntry], sort: &str, descending: bool) {
+    entries.sort_by(|a, b| {
+        let folder_order = (b.kind == "FOLDER").cmp(&(a.kind == "FOLDER"));
+        if !folder_order.is_eq() {
+            return folder_order;
+        }
+        // In TYPE sort, PSD stays ahead of other file types and .psd stays before .psb in both directions.
+        if sort == "TYPE" {
+            let psd_order = (b.kind == "PSD").cmp(&(a.kind == "PSD"));
+            if !psd_order.is_eq() {
+                return psd_order;
+            }
+            if a.kind == "PSD" && b.kind == "PSD" {
+                let ext_order = (a.extension != "psd").cmp(&(b.extension != "psd"));
+                if !ext_order.is_eq() {
+                    return ext_order;
+                }
+            }
+        }
+        let order = match sort {
+            "TYPE" => a
+                .kind
+                .cmp(&b.kind)
+                .then_with(|| a.extension.cmp(&b.extension)),
+            "SIZE" => a.file_size.cmp(&b.file_size),
+            "MODIFIED" => a.modified_at.cmp(&b.modified_at),
+            _ => crate::db::natural_cmp(&a.file_name, &b.file_name),
+        }
+        .then_with(|| crate::db::natural_cmp(&a.file_name, &b.file_name))
+        .then_with(|| a.relative_path.cmp(&b.relative_path));
+        if descending {
+            order.reverse()
+        } else {
+            order
+        }
+    });
+}
+
+#[cfg(test)]
 pub fn list(
     db: &Database,
     id: i64,
@@ -479,15 +798,27 @@ pub fn list(
     sort: String,
     descending: bool,
 ) -> AppResult<WorkspaceListing> {
+    list_with_options(db, id, relative, sort, descending, false)
+}
+
+pub fn list_with_options(
+    db: &Database,
+    id: i64,
+    relative: String,
+    sort: String,
+    descending: bool,
+    recursive: bool,
+) -> AppResult<WorkspaceListing> {
     if !matches!(sort.as_str(), "NAME" | "TYPE" | "SIZE" | "MODIFIED") {
         return Err("WORKSPACE_LIMIT".into());
     }
     let (f, root) = registered_root(db, id)?;
+    let meta_map = db.read_snapshot(|c| load_folder_meta(c, id))?;
     let parts = relative_parts(&relative, true)?;
     let dir = safe_path(&root, &relative, true)?;
     let relative = parts.join("/");
     let mut breadcrumbs = vec![WorkspaceBreadcrumb {
-        name: f.alias,
+        name: f.alias.clone(),
         relative_path: String::new(),
     }];
     let mut current = String::new();
@@ -503,86 +834,286 @@ pub fn list(
     }
     let start = Instant::now();
     let mut entries = Vec::new();
-    for (n, e) in fs::read_dir(&dir)
-        .map_err(|_| "WORKSPACE_READ_FAILED")?
-        .enumerate()
-    {
-        if n >= MAX_ENTRIES || start.elapsed() > Duration::from_secs(15) {
-            return Err("WORKSPACE_LIMIT".into());
+    let mut truncated = false;
+
+    if !recursive {
+        for (n, e) in fs::read_dir(&dir)
+            .map_err(|_| "WORKSPACE_READ_FAILED")?
+            .enumerate()
+        {
+            if n >= MAX_ENTRIES || start.elapsed() > Duration::from_secs(15) {
+                return Err("WORKSPACE_LIMIT".into());
+            }
+            let e = e.map_err(|_| "WORKSPACE_READ_FAILED")?;
+            let path = e.path();
+            let meta = fs::symlink_metadata(&path).map_err(|_| "WORKSPACE_READ_FAILED")?;
+            if sensitive(&path) || plain(&path, meta.is_dir()).is_err() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let relative_path = if relative.is_empty() {
+                name.clone()
+            } else {
+                format!("{relative}/{name}")
+            };
+            // Reparse points and platform-special filename spellings are not actionable entries.
+            if relative_parts(&relative_path, false).is_err() {
+                continue;
+            }
+            let ext = if meta.is_dir() {
+                String::new()
+            } else {
+                extension(&path)
+            };
+            let custom = meta_map
+                .get(&relative_path.to_lowercase())
+                .cloned()
+                .unwrap_or_default();
+            entries.push(WorkspaceEntry {
+                folder_id: id,
+                folder_alias: f.alias.clone(),
+                relative_path,
+                parent_dir: relative.clone(),
+                file_name: name,
+                file_size: if meta.is_dir() { 0 } else { meta.len() },
+                modified_at: crate::comics::modified(&meta),
+                kind: kind(&ext, meta.is_dir()).into(),
+                can_open_default: meta.is_file() && !blocked(&ext),
+                revision: revision(&meta),
+                extension: ext,
+                starred: custom.starred,
+                note: custom.note,
+                tags: custom.tags,
+                meta_updated_at: custom.updated_at,
+            });
         }
-        let e = e.map_err(|_| "WORKSPACE_READ_FAILED")?;
-        let path = e.path();
-        let meta = fs::symlink_metadata(&path).map_err(|_| "WORKSPACE_READ_FAILED")?;
-        if sensitive(&path) || plain(&path, meta.is_dir()).is_err() {
-            continue;
+    } else {
+        let mut stack: Vec<(PathBuf, String, usize)> = vec![(dir.clone(), relative.clone(), 0)];
+        let mut visited = 0usize;
+        while let Some((cur_dir, cur_rel, depth)) = stack.pop() {
+            if start.elapsed() > Duration::from_secs(8)
+                || entries.len() >= MAX_RECURSIVE_ENTRIES
+                || visited >= MAX_ENTRIES
+            {
+                truncated = true;
+                break;
+            }
+            let Ok(read_dir) = fs::read_dir(&cur_dir) else {
+                continue;
+            };
+            for e in read_dir.flatten() {
+                visited += 1;
+                if entries.len() >= MAX_RECURSIVE_ENTRIES || visited >= MAX_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+                let path = e.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if sensitive(&path) || plain(&path, meta.is_dir()).is_err() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                let relative_path = if cur_rel.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{cur_rel}/{name}")
+                };
+                if relative_parts(&relative_path, false).is_err() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    if depth < MAX_RECURSIVE_DEPTH {
+                        stack.push((path, relative_path, depth + 1));
+                    }
+                    continue;
+                }
+                let ext = extension(&path);
+                let custom = meta_map
+                    .get(&relative_path.to_lowercase())
+                    .cloned()
+                    .unwrap_or_default();
+                entries.push(WorkspaceEntry {
+                    folder_id: id,
+                    folder_alias: f.alias.clone(),
+                    relative_path,
+                    parent_dir: cur_rel.clone(),
+                    file_name: name,
+                    file_size: meta.len(),
+                    modified_at: crate::comics::modified(&meta),
+                    kind: kind(&ext, false).into(),
+                    can_open_default: !blocked(&ext),
+                    revision: revision(&meta),
+                    extension: ext,
+                    starred: custom.starred,
+                    note: custom.note,
+                    tags: custom.tags,
+                    meta_updated_at: custom.updated_at,
+                });
+            }
         }
-        let name = e.file_name().to_string_lossy().into_owned();
-        let relative_path = if relative.is_empty() {
-            name.clone()
-        } else {
-            format!("{relative}/{name}")
-        };
-        // Reparse points and platform-special filename spellings are not actionable entries.
-        if relative_parts(&relative_path, false).is_err() {
-            continue;
-        }
-        let ext = if meta.is_dir() {
-            String::new()
-        } else {
-            extension(&path)
-        };
-        entries.push(WorkspaceEntry {
-            relative_path,
-            file_name: name,
-            file_size: if meta.is_dir() { 0 } else { meta.len() },
-            modified_at: crate::comics::modified(&meta),
-            kind: kind(&ext, meta.is_dir()).into(),
-            can_open_default: meta.is_file() && !blocked(&ext),
-            revision: revision(&meta),
-            extension: ext,
-        });
     }
+
     if registered_root(db, id)?.1 != root || safe_path(&root, &relative, true)? != dir {
         return Err("WORKSPACE_CHANGED".into());
     }
-    entries.sort_by(|a, b| {
-        let folder_order = (b.kind == "FOLDER").cmp(&(a.kind == "FOLDER"));
-        if !folder_order.is_eq() {
-            return folder_order;
-        }
-        // In TYPE sort, PSD always stays immediately after folders as the first file type.
-        if sort == "TYPE" {
-            let psd_order = (b.kind == "PSD").cmp(&(a.kind == "PSD"));
-            if !psd_order.is_eq() {
-                return psd_order;
-            }
-        }
-        let order = match sort.as_str() {
-            "TYPE" => a
-                .kind
-                .cmp(&b.kind)
-                .then_with(|| (a.extension != "psd").cmp(&(b.extension != "psd")))
-                .then_with(|| a.extension.cmp(&b.extension)),
-            "SIZE" => a.file_size.cmp(&b.file_size),
-            "MODIFIED" => a.modified_at.cmp(&b.modified_at),
-            _ => crate::db::natural_cmp(&a.file_name, &b.file_name),
-        }
-        .then_with(|| crate::db::natural_cmp(&a.file_name, &b.file_name))
-        .then_with(|| a.relative_path.cmp(&b.relative_path));
-        if descending {
-            order.reverse()
-        } else {
-            order
-        }
-    });
+    sort_entries(&mut entries, &sort, descending);
     Ok(WorkspaceListing {
         folder_id: id,
         relative_dir: relative,
         total: entries.len(),
         entries,
         breadcrumbs,
-        truncated: false,
+        truncated,
     })
+}
+
+pub fn list_virtual(
+    db: &Database,
+    mode: String,
+    query: String,
+    sort: String,
+    descending: bool,
+) -> AppResult<Vec<WorkspaceEntry>> {
+    if !matches!(mode.as_str(), "STARRED" | "RECENT_PROJECTS" | "SEARCH") {
+        return Err("WORKSPACE_LIMIT".into());
+    }
+    let needle = query.trim().to_lowercase();
+    let all_folders = folders(db)?;
+    let mut out = Vec::new();
+    let start = Instant::now();
+
+    if mode == "STARRED" {
+        let rows: Vec<(i64, String, FileMetaRow)> = db.read_snapshot(|c| {
+            let mut stmt = sql(c.prepare(
+                "SELECT folder_id, relative_path, starred, note, tags, updated_at FROM workspace_file_meta WHERE starred=1 ORDER BY updated_at DESC LIMIT 500",
+            ))?;
+            let mapped = sql(stmt.query_map([], |r| {
+                let tags_raw: String = r.get(4)?;
+                let updated_at: Option<String> = r.get(5)?;
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    FileMetaRow {
+                        starred: r.get::<_, i64>(2)? != 0,
+                        note: r.get(3)?,
+                        tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
+                        updated_at,
+                    },
+                ))
+            }))?;
+            sql(mapped.collect::<rusqlite::Result<Vec<_>>>())
+        })?;
+        let folder_map: HashMap<i64, WorkspaceFolder> =
+            all_folders.into_iter().map(|f| (f.id, f)).collect();
+        for (fid, rel, custom) in rows {
+            let Some(f) = folder_map.get(&fid) else {
+                continue;
+            };
+            let Ok(root) = safe_root(db, Path::new(&f.path)) else {
+                continue;
+            };
+            let Ok(path) = safe_any_path(&root, &rel) else {
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if sensitive(&path) || plain(&path, meta.is_dir()).is_err() {
+                continue;
+            }
+            let file_name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| rel.clone());
+            let parent_dir = rel
+                .rsplit_once('/')
+                .map(|(p, _)| p.to_string())
+                .unwrap_or_default();
+            if !needle.is_empty()
+                && !file_name.to_lowercase().contains(&needle)
+                && !custom.note.to_lowercase().contains(&needle)
+                && !custom
+                    .tags
+                    .iter()
+                    .any(|t| t.to_lowercase().contains(&needle))
+                && !f.alias.to_lowercase().contains(&needle)
+            {
+                continue;
+            }
+            let ext = if meta.is_dir() {
+                String::new()
+            } else {
+                extension(&path)
+            };
+            out.push(WorkspaceEntry {
+                folder_id: fid,
+                folder_alias: f.alias.clone(),
+                relative_path: rel,
+                parent_dir,
+                file_name,
+                file_size: if meta.is_dir() { 0 } else { meta.len() },
+                modified_at: crate::comics::modified(&meta),
+                kind: kind(&ext, meta.is_dir()).into(),
+                can_open_default: meta.is_file() && !blocked(&ext),
+                revision: revision(&meta),
+                extension: ext,
+                starred: custom.starred,
+                note: custom.note,
+                tags: custom.tags,
+                meta_updated_at: custom.updated_at,
+            });
+        }
+        sort_entries(&mut out, &sort, descending);
+        return Ok(out);
+    }
+
+    // RECENT_PROJECTS or global SEARCH across all registered workspace folders with per-folder fair budget
+    let folder_count = all_folders.len().max(1);
+    let per_folder_limit = (400usize / folder_count).clamp(40, 200);
+    for f in all_folders {
+        if start.elapsed() > Duration::from_secs(6) {
+            break;
+        }
+        let Ok(listing) = list_with_options(db, f.id, String::new(), "MODIFIED".into(), true, true)
+        else {
+            continue;
+        };
+        let mut picked = 0usize;
+        for entry in listing.entries {
+            if mode == "RECENT_PROJECTS"
+                && !matches!(entry.kind.as_str(), "PSD" | "PROJECT" | "IMAGE")
+            {
+                continue;
+            }
+            if !needle.is_empty()
+                && !entry.file_name.to_lowercase().contains(&needle)
+                && !entry.parent_dir.to_lowercase().contains(&needle)
+                && !entry.note.to_lowercase().contains(&needle)
+                && !entry
+                    .tags
+                    .iter()
+                    .any(|t| t.to_lowercase().contains(&needle))
+                && !entry.folder_alias.to_lowercase().contains(&needle)
+            {
+                continue;
+            }
+            out.push(entry);
+            picked += 1;
+            if picked >= per_folder_limit {
+                break;
+            }
+        }
+    }
+    if mode == "RECENT_PROJECTS" {
+        sort_entries(&mut out, "MODIFIED", true);
+        out.truncate(120);
+    } else {
+        sort_entries(&mut out, &sort, descending);
+        out.truncate(200);
+    }
+    Ok(out)
 }
 struct CheckedSource {
     root: PathBuf,
@@ -632,7 +1163,63 @@ fn recheck(db: &Database, id: i64, relative: &str, s: &CheckedSource) -> AppResu
 pub fn thumbnail(db: &Database, id: i64, relative: String, expected: String) -> AppResult<Vec<u8>> {
     let _permit = Permit::acquire()?;
     let mut s = source(db, id, &relative, Some(&expected))?;
-    if kind(&extension(&s.path), false) != "IMAGE" {
+    let file_kind = kind(&extension(&s.path), false);
+    if file_kind == "PSD" {
+        if s.metadata.len() == 0 || s.metadata.len() > MAX_PSD_BYTES {
+            return Err("WORKSPACE_LIMIT".into());
+        }
+        let mut header_sig = [0u8; 4];
+        s.file
+            .read_exact(&mut header_sig)
+            .map_err(|_| "WORKSPACE_FORMAT")?;
+        if &header_sig != b"8BPS" {
+            return Err("WORKSPACE_FORMAT".into());
+        }
+        recheck(db, id, &relative, &s)?;
+        let cache = crate::workbench_cache::Cache::open(db).ok();
+        let cache_key = crate::workbench_cache::key(
+            "workspace-psd",
+            &format!("{id}:{}", s.path.display()),
+            &expected,
+        );
+        if let Some(output) = cache.as_ref().and_then(|cache| cache.get(&cache_key)) {
+            recheck(db, id, &relative, &s)?;
+            return Ok(output);
+        }
+        let (decoded, _) =
+            crate::psd_preview::decode_preview(&mut s.file, s.metadata.len(), false)?;
+        let output = crate::workbench_cache::encode(decoded).map_err(|_| "WORKSPACE_FORMAT")?;
+        recheck(db, id, &relative, &s)?;
+        if let Some(cache) = cache {
+            let _ = cache.put(&cache_key, &output);
+        }
+        return Ok(output);
+    }
+    if file_kind == "VIDEO" {
+        if s.metadata.len() == 0 {
+            return Err("WORKSPACE_LIMIT".into());
+        }
+        recheck(db, id, &relative, &s)?;
+        let cache = crate::workbench_cache::Cache::open(db).ok();
+        let cache_key = crate::workbench_cache::key(
+            "workspace-video",
+            &format!("{id}:{}", s.path.display()),
+            &expected,
+        );
+        if let Some(output) = cache.as_ref().and_then(|cache| cache.get(&cache_key)) {
+            recheck(db, id, &relative, &s)?;
+            return Ok(output);
+        }
+        let display = crate::db::display_path(&s.path);
+        let decoded = crate::video_preview::extract_thumbnail(Path::new(&display), 512)?;
+        let output = crate::workbench_cache::encode(decoded).map_err(|_| "WORKSPACE_FORMAT")?;
+        recheck(db, id, &relative, &s)?;
+        if let Some(cache) = cache {
+            let _ = cache.put(&cache_key, &output);
+        }
+        return Ok(output);
+    }
+    if file_kind != "IMAGE" {
         return Err("WORKSPACE_FORMAT".into());
     }
     if s.metadata.len() == 0 || s.metadata.len() > MAX_IMAGE_BYTES {
@@ -695,6 +1282,336 @@ pub fn thumbnail(db: &Database, id: i64, relative: String, expected: String) -> 
         let _ = cache.put(&cache_key, &output);
     }
     Ok(output)
+}
+
+fn encode_preview_raster(img: image::DynamicImage) -> AppResult<Vec<u8>> {
+    use image::{codecs::jpeg::JpegEncoder, codecs::png::PngEncoder, ImageEncoder};
+    let img = if img.width().max(img.height()) > 2560 {
+        img.resize(2560, 2560, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let mut out = Vec::new();
+    if img.color().has_alpha() {
+        let rgba = img.to_rgba8();
+        PngEncoder::new_with_quality(
+            &mut out,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Sub,
+        )
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|_| "WORKSPACE_FORMAT")?;
+    } else {
+        let rgb = img.to_rgb8();
+        JpegEncoder::new_with_quality(&mut out, 92)
+            .encode(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|_| "WORKSPACE_FORMAT")?;
+    }
+    Ok(out)
+}
+
+pub fn preview_image(
+    db: &Database,
+    id: i64,
+    relative: String,
+    expected: String,
+) -> AppResult<Vec<u8>> {
+    let _permit = Permit::acquire()?;
+    let mut s = source(db, id, &relative, Some(&expected))?;
+    let file_kind = kind(&extension(&s.path), false);
+    if file_kind == "PSD" {
+        if s.metadata.len() == 0 || s.metadata.len() > MAX_PSD_BYTES {
+            return Err("WORKSPACE_LIMIT".into());
+        }
+        let (decoded, _) = crate::psd_preview::decode_preview(&mut s.file, s.metadata.len(), true)?;
+        recheck(db, id, &relative, &s)?;
+        return encode_preview_raster(decoded);
+    }
+    if file_kind == "VIDEO" {
+        if s.metadata.len() == 0 {
+            return Err("WORKSPACE_LIMIT".into());
+        }
+        recheck(db, id, &relative, &s)?;
+        let display = crate::db::display_path(&s.path);
+        let decoded = crate::video_preview::extract_thumbnail(Path::new(&display), 1280)?;
+        recheck(db, id, &relative, &s)?;
+        return encode_preview_raster(decoded);
+    }
+    if file_kind != "IMAGE" {
+        return Err("WORKSPACE_FORMAT".into());
+    }
+    if s.metadata.len() == 0 || s.metadata.len() > MAX_IMAGE_BYTES {
+        return Err("WORKSPACE_LIMIT".into());
+    }
+    let mut bytes = Vec::new();
+    s.file
+        .by_ref()
+        .take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "WORKSPACE_READ_FAILED")?;
+    if bytes.len() as u64 != s.metadata.len() {
+        return Err("WORKSPACE_CHANGED".into());
+    }
+    recheck(db, id, &relative, &s)?;
+    let _ = crate::screenshot_gallery::dimensions(&bytes).map_err(|e| {
+        if e == "SCREENSHOT_LIMIT" {
+            "WORKSPACE_LIMIT"
+        } else {
+            "WORKSPACE_FORMAT"
+        }
+    })?;
+    Ok(bytes)
+}
+
+pub fn inspect_file(
+    db: &Database,
+    id: i64,
+    relative: String,
+    expected: String,
+) -> AppResult<WorkspaceFilePreviewInfo> {
+    let _permit = Permit::acquire()?;
+    let mut s = source(db, id, &relative, Some(&expected))?;
+    let normalized = relative_parts(&relative, false)?.join("/");
+    let meta = db.read_snapshot(|c| load_single_meta(c, id, &normalized))?;
+    let file_kind = kind(&extension(&s.path), false);
+    let mut width = None;
+    let mut height = None;
+    let mut psd = None;
+    if file_kind == "PSD" {
+        if let Ok(info) = crate::psd_preview::inspect(&mut s.file) {
+            width = Some(info.width);
+            height = Some(info.height);
+            psd = Some(info);
+        }
+    } else if file_kind == "IMAGE" && s.metadata.len() <= MAX_IMAGE_BYTES {
+        let mut head = Vec::new();
+        if s.file
+            .by_ref()
+            .take(256 * 1024)
+            .read_to_end(&mut head)
+            .is_ok()
+        {
+            if let Ok((_, w, h)) = crate::screenshot_gallery::dimensions(&head) {
+                width = Some(w);
+                height = Some(h);
+            }
+        }
+    }
+    recheck(db, id, &relative, &s)?;
+    Ok(WorkspaceFilePreviewInfo {
+        width,
+        height,
+        psd,
+        starred: meta.starred,
+        note: meta.note,
+        tags: meta.tags,
+        meta_updated_at: meta.updated_at,
+    })
+}
+
+fn is_text_previewable(ext: &str) -> bool {
+    matches!(
+        ext,
+        "txt"
+            | "md"
+            | "markdown"
+            | "ass"
+            | "ssa"
+            | "srt"
+            | "vtt"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "xml"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "log"
+            | "nfo"
+            | "css"
+            | "html"
+            | "htm"
+            | "svg"
+            | "js"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "rs"
+            | "py"
+            | "c"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "java"
+            | "go"
+            | "sql"
+            | "sh"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "rtf"
+    )
+}
+
+pub fn read_text_preview(
+    db: &Database,
+    id: i64,
+    relative: String,
+    expected: String,
+) -> AppResult<WorkspaceTextPreview> {
+    let _permit = Permit::acquire()?;
+    let mut s = source(db, id, &relative, Some(&expected))?;
+    let ext = extension(&s.path);
+    if !is_text_previewable(&ext) {
+        return Err("WORKSPACE_FORMAT".into());
+    }
+    let total_bytes = s.metadata.len();
+    let mut raw = Vec::new();
+    s.file
+        .by_ref()
+        .take(MAX_TEXT_PREVIEW_BYTES as u64)
+        .read_to_end(&mut raw)
+        .map_err(|_| "WORKSPACE_READ_FAILED")?;
+    recheck(db, id, &relative, &s)?;
+    let truncated = (raw.len() as u64) < total_bytes;
+    let (text, encoding) = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        (
+            String::from_utf8_lossy(&raw[3..]).into_owned(),
+            "UTF-8".to_string(),
+        )
+    } else if raw.starts_with(&[0xFF, 0xFE]) {
+        let (cow, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(&raw[2..]);
+        (cow.into_owned(), "UTF-16LE".to_string())
+    } else if raw.starts_with(&[0xFE, 0xFF]) {
+        let (cow, _) = encoding_rs::UTF_16BE.decode_without_bom_handling(&raw[2..]);
+        (cow.into_owned(), "UTF-16BE".to_string())
+    } else if let Ok(valid) = std::str::from_utf8(&raw) {
+        (valid.to_string(), "UTF-8".to_string())
+    } else {
+        // Fallback through GB18030 -> Shift_JIS -> UTF-8 lossy
+        let (gb, _, gb_bad) = encoding_rs::GB18030.decode(&raw);
+        if !gb_bad {
+            (gb.into_owned(), "GB18030".to_string())
+        } else {
+            let (sjis, _, sjis_bad) = encoding_rs::SHIFT_JIS.decode(&raw);
+            if !sjis_bad {
+                (sjis.into_owned(), "Shift_JIS".to_string())
+            } else {
+                (
+                    String::from_utf8_lossy(&raw).into_owned(),
+                    "UTF-8".to_string(),
+                )
+            }
+        }
+    };
+    Ok(WorkspaceTextPreview {
+        text: text.replace('\0', ""),
+        encoding,
+        total_bytes,
+        truncated,
+    })
+}
+
+pub fn read_pdf_range(
+    db: &Database,
+    id: i64,
+    relative: String,
+    expected: String,
+    begin: u64,
+    end: u64,
+) -> AppResult<Vec<u8>> {
+    let _permit = Permit::acquire()?;
+    let mut s = source(db, id, &relative, Some(&expected))?;
+    if extension(&s.path) != "pdf" {
+        return Err("WORKSPACE_FORMAT".into());
+    }
+    let total = s.metadata.len();
+    if total == 0 || total > MAX_PDF_BYTES {
+        return Err("WORKSPACE_LIMIT".into());
+    }
+    let mut magic = [0u8; 5];
+    s.file
+        .read_exact(&mut magic)
+        .map_err(|_| "WORKSPACE_FORMAT")?;
+    if &magic != b"%PDF-" {
+        return Err("WORKSPACE_FORMAT".into());
+    }
+    if begin >= end || end > total || (end - begin) > MAX_PDF_RANGE_BYTES as u64 {
+        return Err("WORKSPACE_LIMIT".into());
+    }
+    s.file
+        .seek(SeekFrom::Start(begin))
+        .map_err(|_| "WORKSPACE_READ_FAILED")?;
+    let mut out = vec![0u8; (end - begin) as usize];
+    s.file
+        .read_exact(&mut out)
+        .map_err(|_| "WORKSPACE_READ_FAILED")?;
+    recheck(db, id, &relative, &s)?;
+    Ok(out)
+}
+
+pub fn copy_image_to_clipboard(
+    db: &Database,
+    id: i64,
+    relative: String,
+    expected: String,
+) -> AppResult<()> {
+    let bytes = preview_image(db, id, relative, expected)?;
+    let mut reader = image::ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|_| "WORKSPACE_FORMAT")?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|_| "WORKSPACE_FORMAT")?;
+    crate::workbench_clipboard::copy_image(&img)
+}
+
+pub(crate) fn read_for_cover(
+    db: &Database,
+    id: i64,
+    relative: String,
+    expected: String,
+) -> AppResult<Vec<u8>> {
+    let bytes = preview_image(db, id, relative, expected)?;
+    if bytes.len() > 24 * 1024 * 1024 {
+        return Err("WORKSPACE_LIMIT".into());
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn drag_sources_batch(
+    db: &Database,
+    items: Vec<WorkspaceDragItem>,
+) -> AppResult<Vec<crate::workspace_drag::Source>> {
+    if items.is_empty() || items.len() > crate::workspace_drag::MAX_FILES {
+        return Err("WORKSPACE_LIMIT".into());
+    }
+    let mut sources = Vec::with_capacity(items.len());
+    for item in items {
+        sources.push(drag_source(
+            db,
+            item.folder_id,
+            &item.relative_path,
+            &item.revision,
+        )?);
+    }
+    Ok(sources)
 }
 fn open_checked<F>(db: &Database, id: i64, relative: &str, open: F) -> AppResult<()>
 where
@@ -1188,7 +2105,7 @@ mod tests {
     fn migration38_preserves_existing_gallery_and_settings_and_is_idempotent() {
         let (_temp, db, _root, _id) = fixture();
         let c = db.connect().unwrap();
-        c.execute_batch("DROP TABLE workspace_folders; DROP TABLE mpv_playback_sessions; DELETE FROM mediashelf_schema_migrations WHERE version=38;
+        c.execute_batch("DROP TABLE workspace_file_meta; DROP TABLE workspace_folders; DROP TABLE mpv_playback_sessions; DELETE FROM mediashelf_schema_migrations WHERE version>=38;
             INSERT INTO screenshot_folders(path,alias,note) VALUES('synthetic-offline','shots','retained note');
             INSERT INTO screenshot_images(folder_id,relative_path,file_name,file_size,modified_at,revision,mime,width,height,note,tags,starred) VALUES(1,'scene.png','scene.png',100,'stamp','rev','image/png',32,18,'kept','[\"tag\"]',1);
             INSERT OR REPLACE INTO settings(key,value) VALUES('round9-synthetic','keep');").unwrap();
@@ -1221,13 +2138,165 @@ mod tests {
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-            38
+            39
         );
         assert!(c
             .query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
             .optional()
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn studio_v2_flat_view_file_meta_virtual_and_text_preview_work() {
+        let (_temp, db, root, id) = fixture();
+        fs::create_dir_all(root.join("sub/nested")).unwrap();
+        fs::write(
+            root.join("sub/nested/script.ass"),
+            "[Script Info]\nTitle: 合成测试字幕",
+        )
+        .unwrap();
+        fs::write(root.join("sub/project.prproj"), b"<PremiereData/>").unwrap();
+        png(&root.join("top.png"), 64, 48);
+
+        let flat = list_with_options(&db, id, String::new(), "NAME".into(), false, true).unwrap();
+        let script = flat
+            .entries
+            .iter()
+            .find(|e| e.relative_path == "sub/nested/script.ass")
+            .unwrap();
+        assert_eq!(script.parent_dir, "sub/nested");
+        let top = flat
+            .entries
+            .iter()
+            .find(|e| e.relative_path == "top.png")
+            .unwrap();
+        assert!(top.parent_dir.is_empty());
+
+        let meta = update_file_meta(
+            &db,
+            id,
+            "sub/nested/script.ass".into(),
+            true,
+            "核心台词稿".into(),
+            vec!["字幕".into(), "已核".into()],
+            None,
+        )
+        .unwrap();
+        assert!(meta.starred);
+        assert!(meta.meta_updated_at.is_some());
+        assert_eq!(meta.note, "核心台词稿");
+        assert_eq!(meta.tags, vec!["字幕", "已核"]);
+        // CAS mismatch must reject stale meta writes
+        assert_eq!(
+            update_file_meta(
+                &db,
+                id,
+                "sub/nested/script.ass".into(),
+                false,
+                "stale".into(),
+                vec![],
+                Some("stale-stamp".into()),
+            )
+            .unwrap_err(),
+            "WORKSPACE_META_CONFLICT"
+        );
+        // TYPE descending must keep .psd ahead of .psb
+        fs::write(root.join("alpha.psb"), b"8BPS").unwrap();
+        fs::write(root.join("zeta.psd"), b"8BPS").unwrap();
+        let type_desc =
+            list_with_options(&db, id, String::new(), "TYPE".into(), true, false).unwrap();
+        let psd_pos = type_desc
+            .entries
+            .iter()
+            .position(|e| e.file_name == "zeta.psd")
+            .unwrap();
+        let psb_pos = type_desc
+            .entries
+            .iter()
+            .position(|e| e.file_name == "alpha.psb")
+            .unwrap();
+        assert!(psd_pos < psb_pos);
+
+        let starred = list_virtual(
+            &db,
+            "STARRED".into(),
+            String::new(),
+            "MODIFIED".into(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(starred.len(), 1);
+        assert_eq!(starred[0].relative_path, "sub/nested/script.ass");
+        assert!(starred[0].starred);
+
+        // Batch star executes in a single transaction
+        let batch_res = batch_update_starred(
+            &db,
+            vec![
+                WorkspaceStarTarget {
+                    folder_id: id,
+                    relative_path: "sub/project.prproj".into(),
+                    expected_meta_updated_at: Some(String::new()),
+                },
+                WorkspaceStarTarget {
+                    folder_id: id,
+                    relative_path: "top.png".into(),
+                    expected_meta_updated_at: Some(String::new()),
+                },
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(batch_res.len(), 2);
+        assert!(batch_res
+            .iter()
+            .all(|m| m.starred && m.meta_updated_at.is_some()));
+        let starred_after_batch = list_virtual(
+            &db,
+            "STARRED".into(),
+            String::new(),
+            "MODIFIED".into(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(starred_after_batch.len(), 3);
+
+        let recent_projects = list_virtual(
+            &db,
+            "RECENT_PROJECTS".into(),
+            String::new(),
+            "MODIFIED".into(),
+            true,
+        )
+        .unwrap();
+        assert!(recent_projects
+            .iter()
+            .any(|e| e.relative_path == "sub/project.prproj"));
+
+        let searched = list_virtual(
+            &db,
+            "SEARCH".into(),
+            "核心台词".into(),
+            "MODIFIED".into(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].relative_path, "sub/nested/script.ass");
+
+        let preview = read_text_preview(
+            &db,
+            id,
+            "sub/nested/script.ass".into(),
+            script.revision.clone(),
+        )
+        .unwrap();
+        assert!(preview.text.contains("合成测试字幕"));
+        assert!(!preview.truncated);
+
+        let cover_bytes = read_for_cover(&db, id, "top.png".into(), top.revision.clone()).unwrap();
+        assert!(!cover_bytes.is_empty());
     }
     #[test]
     fn descendant_links_are_rejected_without_following_them() {

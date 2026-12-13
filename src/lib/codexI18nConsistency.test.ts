@@ -1,4 +1,5 @@
 import {workspaceCopy} from './workspaceCopy';
+import {workbenchV2Copy} from './workbenchV2Copy';
 import {studioMessages} from './studioMessages';
 import {shortcutCopy} from './shortcutHelp';
 import {round8GalleryCopy} from './round8GalleryCopy';
@@ -23,7 +24,7 @@ import type {AppLanguage} from '../types/media';
 const locales: AppLanguage[] = ['zh-CN', 'en-US', 'ja-JP', 'ko-KR'];
 type Bundle = Record<AppLanguage, Record<string, string>>;
 const bundles: Array<[string, Bundle]> = [
-  ['workspaceCopy',workspaceCopy], ['shortcutCopy', shortcutCopy], ['round8GalleryCopy', round8GalleryCopy],
+  ['workspaceCopy',workspaceCopy], ['workbenchV2Copy', workbenchV2Copy], ['shortcutCopy', shortcutCopy], ['round8GalleryCopy', round8GalleryCopy],
   ['round8KnowledgeCopy', round8KnowledgeCopy], ['round8UiCopy', round8UiCopy],
   ['studioMessages', studioMessages], ['bookMessages', bookMessages], ['comicMessages', comicMessages],
   ['collectionMessages', collectionMessages], ['backupMessages', backupMessages],

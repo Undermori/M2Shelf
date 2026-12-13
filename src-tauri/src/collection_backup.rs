@@ -17,7 +17,7 @@ use std::{
 use uuid::Uuid;
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
-const SCHEMA: i64 = 38;
+const SCHEMA: i64 = 39;
 const MAX_DB: u64 = 512 * 1024 * 1024;
 const MAX_COVERS: u64 = 256 * 1024 * 1024;
 const MAX_COVER: u64 = 15 * 1024 * 1024;
@@ -36,6 +36,7 @@ const SAFE_SETTINGS: &[&str] = &[
     "auto_check_updates",
     "auto_scan_on_startup",
     "all_resources_flattened",
+    "series_cover_mode",
     "main_window_size",
     "collection_sort_all",
     "collection_sort_browse",
@@ -365,14 +366,19 @@ fn check_db(path: &Path, expected: &[(String, String, String)]) -> AppResult<Vec
     let compatible = expected
         .iter()
         .filter(|(_, name, _)| {
-            (version >= 38
+            (version >= 39
                 || !matches!(
                     name.as_str(),
-                    "workspace_folders"
-                        | "mpv_playback_sessions"
-                        | "mpv_playback_sessions_time"
-                        | "mpv_playback_sessions_token"
+                    "workspace_file_meta" | "workspace_file_meta_star"
                 ))
+                && (version >= 38
+                    || !matches!(
+                        name.as_str(),
+                        "workspace_folders"
+                            | "mpv_playback_sessions"
+                            | "mpv_playback_sessions_time"
+                            | "mpv_playback_sessions_token"
+                    ))
                 && (version >= 37
                     || !matches!(
                         name.as_str(),
@@ -1713,8 +1719,8 @@ mod tests {
     }
 
     #[test]
-    fn schema32_to_37_backups_validate_before_staged_upgrade() {
-        for old_schema in [32, 33, 34, 35, 36, 37] {
+    fn schema32_to_38_backups_validate_before_staged_upgrade() {
+        for old_schema in [32, 33, 34, 35, 36, 37, 38] {
             let (t, app, db, archive) = fixture();
             export(&db, &app, &archive).unwrap();
             let p = prepare(&app, &archive).unwrap();
@@ -1722,7 +1728,10 @@ mod tests {
             let old = t.path().join("legacy.db");
             snapshot(&dir.join("collection.db"), &old).unwrap();
             let c = Connection::open(&old).unwrap();
-            c.execute_batch("DROP TABLE workspace_folders; DROP TABLE mpv_playback_sessions; DELETE FROM mediashelf_schema_migrations WHERE version>=38;").unwrap();
+            c.execute_batch("DROP TABLE workspace_file_meta; DELETE FROM mediashelf_schema_migrations WHERE version>=39;").unwrap();
+            if old_schema < 38 {
+                c.execute_batch("DROP TABLE workspace_folders; DROP TABLE mpv_playback_sessions; DELETE FROM mediashelf_schema_migrations WHERE version>=38;").unwrap();
+            }
             if old_schema < 37 {
                 c.execute_batch("DROP TRIGGER private_note_updates_insert; DROP TRIGGER private_note_updates_save; DROP TABLE private_note_updates; DROP TABLE screenshot_images; DROP TABLE screenshot_folders; DELETE FROM mediashelf_schema_migrations WHERE version>=37;").unwrap();
             }
@@ -1773,7 +1782,7 @@ mod tests {
                         |r| r.get::<_, i64>(0)
                     )
                     .unwrap(),
-                38
+                39
             );
             assert_eq!(
                 db.connect()

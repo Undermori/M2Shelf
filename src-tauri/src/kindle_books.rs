@@ -487,6 +487,13 @@ pub fn chapter(file: &mut File, locator: &str) -> AppResult<Vec<EpubBlock>> {
         .ok_or("COMIC_PAGE_CHANGED")?;
     safe_html(&chapter.html, &book.resources)
 }
+fn image_attr(element: &scraper::node::Element) -> Option<&str> {
+    element
+        .attrs()
+        .find(|(name, _)| *name == "src" || *name == "href" || *name == "xlink:href")
+        .map(|(_, value)| value.trim())
+}
+
 pub fn cover(file: &mut File) -> AppResult<Option<Vec<u8>>> {
     let book = parsed(file)?;
     if let Some(cover) = book.resources.get(&book.cover) {
@@ -496,10 +503,9 @@ pub fn cover(file: &mut File) -> AppResult<Option<Vec<u8>>> {
     // referenced in reading order, never a remote URL or an arbitrary resource.
     for chapter in &book.chapters {
         let document = scraper::Html::parse_fragment(&chapter.html);
-        let selector = scraper::Selector::parse("img").map_err(|_| invalid())?;
+        let selector = scraper::Selector::parse("img, image").map_err(|_| invalid())?;
         for image in document.select(&selector) {
-            if let Some(bytes) = image
-                .attr("src")
+            if let Some(bytes) = image_attr(image.value())
                 .and_then(resource_id)
                 .and_then(|id| book.resources.get(&id))
             {
@@ -549,7 +555,16 @@ fn safe_html(html: &str, resources: &HashMap<u64, Vec<u8>>) -> AppResult<Vec<Epu
                 | "video"
                 | "noscript"
                 | "template"
-                | "svg"
+                | "desc"
+                | "defs"
+                | "metadata"
+                | "symbol"
+                | "clippath"
+                | "mask"
+                | "pattern"
+                | "lineargradient"
+                | "radialgradient"
+                | "filter"
         ) {
             continue;
         }
@@ -619,12 +634,12 @@ fn safe_html(html: &str, resources: &HashMap<u64, Vec<u8>>) -> AppResult<Vec<Epu
                 ..Default::default()
             });
         }
-        if name == "img" {
+        if matches!(name, "img" | "image") {
             crate::ebooks::flush_text(&mut blocks, &mut text, &mut runs, &tag);
             if let Some(bytes) = node
                 .value()
                 .as_element()
-                .and_then(|e| e.attr("src"))
+                .and_then(image_attr)
                 .and_then(resource_id)
                 .and_then(|id| resources.get(&id))
             {
@@ -693,6 +708,23 @@ mod tests {
         assert_eq!(
             safe_html(&nested, &HashMap::new()).err().unwrap(),
             "BOOK_KINDLE_LIMIT"
+        );
+    }
+    #[test]
+    fn kf8_svg_wrapped_comic_image_extracts_image_and_skips_desc() {
+        let png = STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH3sAAAAASUVORK5CYII=")
+            .unwrap();
+        let mut resources = HashMap::new();
+        resources.insert(1_u64, png);
+        let blocks = safe_html(
+            "<body><svg viewBox='0 0 800 1200'><desc>Ignore SVG noise</desc><image xlink:href='resource00001.png'/></svg></body>",
+            &resources,
+        )
+        .unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert!(
+            matches!(&blocks[0], EpubBlock::Image { data_url } if data_url.starts_with("data:image/png;base64,"))
         );
     }
     #[test]

@@ -15,9 +15,17 @@ export function naturalCompare(a: string, b: string, language: AppLanguage = get
   return collator.compare(a, b);
 }
 
+export function nodeReleaseDate(node: MediaNode): string | null {
+  return (node.tmdbBinding?.active ? node.tmdbBinding.movie.releaseDate : null)
+    || node.binding?.providerDate
+    || node.seriesReleaseDate
+    || null;
+}
+
 export function compareMediaNodes(a: MediaNode, b: MediaNode, sort: CollectionSort, language: AppLanguage): number {
   const byTitle = naturalCompare(nodeDisplayTitle(a, language), nodeDisplayTitle(b, language), language);
   if (sort === "title-desc") return -byTitle;
+  if (sort.startsWith("release-")) return compareFileModifiedTimes(nodeReleaseDate(a), nodeReleaseDate(b), sort) || naturalCompare(a.folderName ?? "", b.folderName ?? "", language) || byTitle || a.id - b.id;
   if (sort === "added-desc") return b.createdAt.localeCompare(a.createdAt) || byTitle;
   if (sort === "added-asc") return a.createdAt.localeCompare(b.createdAt) || byTitle;
   if (sort.startsWith("watched-")) return compareFileModifiedTimes(a.lastWatchedAt, b.lastWatchedAt, sort) || byTitle || a.id - b.id;
@@ -110,13 +118,19 @@ export function bindingDisplayTitle(node: MediaNode, language: AppLanguage = get
     || null;
 }
 
+export function appendSeriesSuffix(title: string, language: AppLanguage = getActiveLanguage()): string {
+  if (!title.trim()) return title;
+  const suffix = translate(language, "node.seriesSuffix");
+  return title.trimEnd().toLocaleLowerCase(language).endsWith(suffix.trim().toLocaleLowerCase(language))
+    ? title
+    : `${title}${suffix}`;
+}
+
 export function nodeDisplayTitle(node: MediaNode, language: AppLanguage = getActiveLanguage()): string {
   if (node.manualDisplayName && node.displayName?.trim()) return node.displayName.trim();
   const bindingTitle = (node.tmdbBinding?.active ? node.tmdbBinding.movie.title : null) || bindingDisplayTitle(node, language);
-  let title = bindingTitle || node.displayName?.trim() || node.folderName?.trim() || translate(language, "format.unnamedDirectory");
-  const suffix = translate(language, "node.seriesSuffix");
-  if (bindingTitle && node.nodeType === "CONTAINER" && !title.toLocaleLowerCase(language).endsWith(suffix.trim().toLocaleLowerCase(language))) title += suffix;
-  return title;
+  const title = bindingTitle || node.displayName?.trim() || node.folderName?.trim() || translate(language, "format.unnamedDirectory");
+  return node.nodeType === "CONTAINER" ? appendSeriesSuffix(title, language) : title;
 }
 
 export function nodeHasVideo(node: MediaNode): boolean {
@@ -139,7 +153,7 @@ export function canBindTmdb(node: MediaNode): boolean {
 }
 
 export function mediaBadge(node:MediaNode):string {
-  const media=node.mediaKind==='ARTBOOK'?'artbook.name':node.mediaKind==='DOUJIN'?'doujin.name':node.mediaKind==='EBOOK'?'ebook.name':node.mediaKind==='COMIC'?'comic.name':node.mediaKind==='ANIMATION'||node.binding?.providerSubjectType===2?'comic.animation':node.mediaKind==='LIVE_ACTION'||node.binding?.providerSubjectType===6?'comic.liveAction':'comic.unboundVideo';
+  const media=node.mediaKind==='ARTBOOK'?'artbook.name':node.mediaKind==='DOUJIN'?'doujin.name':node.mediaKind==='EBOOK'?'ebook.name':node.mediaKind==='COMIC'?'comic.name':node.mediaKind==='ANIMATION'||node.binding?.providerSubjectType===2||node.seriesSubjectType===2?'comic.animation':node.mediaKind==='LIVE_ACTION'||node.binding?.providerSubjectType===6||node.seriesSubjectType===6?'comic.liveAction':'comic.unboundVideo';
   const structure=node.nodeType==='CONTAINER'?'card.systemSeries':node.nodeType==='MIXED'?'card.systemOtherResources':'card.systemWork';
   return translateActive('comic.badge',{media:translateActive(media),structure:translateActive(structure)});
 }

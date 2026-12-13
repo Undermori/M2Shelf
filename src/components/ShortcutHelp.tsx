@@ -21,9 +21,47 @@ export function ShortcutHelp({ enabled }: { enabled: boolean }) {
     return () => { window.removeEventListener('keydown', key); window.removeEventListener('m2shelf-shortcuts', open); };
   }, [enabled]);
   const groups = [
-    { title: copy.general, rows: [['Ctrl + K', copy.search], ['Ctrl + F', copy.find], ['Alt + ←', copy.back], ['?', copy.help], ['Esc', copy.dismiss]] },
-    { title: copy.studio, rows: [['Ctrl + 1 / 2 / 3', copy.tabs], ['Enter',copy.openFile], ['Ctrl + S', copy.save], ['← / →', copy.images], ['↑ ↓ ← →', copy.grid]] },
-    { title: copy.reader, rows: [['PgUp / PgDn', copy.pages], ['F', copy.fullscreen], ['B', copy.bookmark]] },
+    {
+      title: copy.general,
+      rows: [
+        ['Ctrl + K', copy.quickJump],
+        ['Ctrl + Shift + F', copy.globalSearch],
+        ['Ctrl + F', copy.find],
+        ['Ctrl + ,', copy.settings],
+        ['Alt + ←', copy.back],
+        ['Ctrl + R / F5', copy.reload],
+        ['? / F1', copy.help],
+        ['Esc', copy.dismiss],
+      ],
+    },
+    {
+      title: copy.notes,
+      rows: [
+        ['Ctrl + 1 / 2 / 3', copy.tabs],
+        ['Ctrl + N', copy.newNote],
+        ['Ctrl + O', copy.openExternal],
+        ['Ctrl + S', copy.save],
+        ['Ctrl + \\ / Alt + Z', copy.focusReading],
+      ],
+    },
+    {
+      title: copy.studioMedia,
+      rows: [
+        ['Space', copy.quickLook],
+        ['Enter', copy.openFile],
+        ['Backspace', copy.parentFolder],
+        ['← / →', copy.images],
+      ],
+    },
+    {
+      title: copy.reader,
+      rows: [
+        ['← / → / PgUp / PgDn', copy.pages],
+        ['Home / End', copy.firstLast],
+        ['F', copy.fullscreen],
+        ['B', copy.bookmark],
+      ],
+    },
   ];
   return <dialog ref={ref} className="shortcut-help" aria-labelledby={title}>
     <header><h2 id={title}>{copy.title}</h2><form method="dialog"><button autoFocus type="submit" className="button ghost">{copy.close}</button></form></header>

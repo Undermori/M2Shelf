@@ -6,7 +6,7 @@ import type {ComicBook} from '../types/comic';
 import type {CollectionSort,LibraryRoot,MediaNode,ViewMode} from '../types/media';
 import type {LogicalGroup,BookCatalogue} from '../types/catalogue';
 import {useI18n} from '../lib/i18n';
-import {nodeDisplayTitle,errorMessage,naturalCompare} from '../lib/format';
+import {appendSeriesSuffix,nodeDisplayTitle,errorMessage,naturalCompare} from '../lib/format';
 import {PosterGrid} from './PosterGrid';
 import {MediaCard} from './MediaCard';
 import {BookPosterCard} from './BookPosterCard';
@@ -46,11 +46,11 @@ export function SmartMixedBrowser({root,sort,filter,tagFilterId,viewMode,coverRe
 
  const group=catalogue?.groups.find(g=>g.id===destination.group);
  function relative(book:ComicBook){const base=root.path.replaceAll('\\','/').replace(/\/$/,'')+'/';const path=book.sourcePath?.replaceAll('\\','/');return path?.toLowerCase().startsWith(base.toLowerCase())?path.slice(base.length):book.displayName;}
- const title=(g:LogicalGroup)=>g.coverNode?nodeDisplayTitle(g.coverNode,language):g.title;
+ const title=(g:LogicalGroup)=>g.coverNode?nodeDisplayTitle(g.coverNode,language):g.kind==='SERIES'?appendSeriesSuffix(g.title,language):g.title;
  const match=(name:string,node?:MediaNode|null)=>name.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase())&&(tagFilterId===null||!!node?.userTags.some(tag=>tag.id===tagFilterId));
- const candidates=useMemo(()=>catalogue?bookCollectionEntries(root,catalogue,destination.category).map(entry=>({...entry,name:entry.node?nodeDisplayTitle(entry.node,language):entry.name})):[],[catalogue,root,destination.category,language]);
+ const candidates=useMemo(()=>catalogue?bookCollectionEntries(root,catalogue,destination.category).map(entry=>({...entry,name:entry.node?nodeDisplayTitle(entry.node,language):entry.group?.kind==='SERIES'?appendSeriesSuffix(entry.name,language):entry.name})):[],[catalogue,root,destination.category,language]);
  const entries=candidates.filter(e=>match(e.name,e.node)&&(!collection||collection.matches(e.group?e.group.books.map(book=>({kind:"BOOK" as const,id:book.id})):e.node?collection.nodeTargets(e.node):[],stateFilter)));
- entries.sort((a,b)=>{let value=naturalCompare(a.name,b.name);if(!sort.startsWith('title-')){const stamp=(e:typeof a)=>e.group?Math.max(...e.group.books.map(book=>sort.startsWith('added-')?book.id:Date.parse(sort.startsWith('watched-')?book.progress?.lastReadAt??'':book.modifiedAt)||0)):Date.parse(e.node?.updatedAt??'')||0;value=stamp(a)-stamp(b);}return sort.endsWith('-desc')?-value:value;});
+ entries.sort((a,b)=>{if(sort.startsWith('release-')){const left=a.node?Date.parse((a.node.tmdbBinding?.active?a.node.tmdbBinding.movie.releaseDate:null)||a.node.binding?.providerDate||''):NaN;const right=b.node?Date.parse((b.node.tmdbBinding?.active?b.node.tmdbBinding.movie.releaseDate:null)||b.node.binding?.providerDate||''):NaN;if(Number.isFinite(left)||Number.isFinite(right)){if(!Number.isFinite(left))return 1;if(!Number.isFinite(right))return -1;if(left!==right)return sort.endsWith('-asc')?left-right:right-left;}return naturalCompare(a.name,b.name);}let value=naturalCompare(a.name,b.name);if(!sort.startsWith('title-')){const stamp=(e:typeof a)=>e.group?Math.max(...e.group.books.map(book=>sort.startsWith('added-')?book.id:Date.parse(sort.startsWith('watched-')?book.progress?.lastReadAt??'':book.modifiedAt)||0)):Date.parse(e.node?.updatedAt??'')||0;value=stamp(a)-stamp(b);}return sort.endsWith('-desc')?-value:value;});
  const nodeKey=candidates.filter(e=>e.node).map(e=>e.node!.id).join(',');
  useLayoutEffect(()=>onPresentation({title:group?title(group):destination.category.split('/').pop()||root.displayName,path:destination.category?root.path+'/'+destination.category:root.path,count:group?.books.length??entries.length,totalCount:candidates.length,detail:!!group,nodes:candidates.flatMap(e=>e.node?[e.node]:[]),visibleNodes:entries.flatMap(e=>e.node?[e.node]:[]),back:localBack,home:()=>navigate({category:'',group:null})}),[destination,catalogue,entries.length,nodeKey,entries.map(e=>e.node?.id??e.group?.id).join(','),language,root.displayName]);
  const menuAt=(event:React.MouseEvent,path:string,node?:MediaNode|null,book?:ComicBook)=>{event.preventDefault();setMenu({...menuPoint(event),path,node,book});};

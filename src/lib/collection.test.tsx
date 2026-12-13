@@ -17,7 +17,7 @@ import {backupMessages} from './backupMessages';
 
 const mocks=vi.hoisted(()=>({snapshot:vi.fn(),set:vi.fn(),notice:vi.fn(),flush:vi.fn(),save:vi.fn(),open:vi.fn(),export:vi.fn(),prepare:vi.fn(),apply:vi.fn(),discard:vi.fn()}));
 vi.mock('./api',()=>({desktopAvailable:true,api:{collectionStatuses:mocks.snapshot,setCollectionStatus:mocks.set,collectionRestoreNotice:mocks.notice,exportCollectionBackup:mocks.export,prepareCollectionRestore:mocks.prepare,applyCollectionRestore:mocks.apply,discardCollectionRestore:mocks.discard}}));
-vi.mock('./settingsStore',()=>({useAppSettings:()=>({saving:false,flush:mocks.flush})}));
+vi.mock('./settingsStore',()=>({useAppSettings:()=>({saving:false,flush:mocks.flush}),useSeriesCoverMode:()=>'COLLAGE'}));
 vi.mock('@tauri-apps/plugin-dialog',()=>({save:mocks.save,open:mocks.open}));
 vi.mock('../hooks/useCoverDataUrl',()=>({useCoverDataUrl:()=>({coverUrl:null})}));
 vi.mock('../hooks/usePosterViewportLifecycle',()=>({usePosterViewportLifecycle:()=>({coverRequested:false,coverVisible:false})}));

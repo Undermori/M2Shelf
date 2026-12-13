@@ -403,6 +403,12 @@ pub(crate) fn validate_cover_payload(bytes: &[u8]) -> AppResult<()> {
     cover_payload_dimensions(bytes).map(|_| ())
 }
 
+pub(crate) fn raw_image_dimensions(bytes: &[u8]) -> AppResult<(u32, u32)> {
+    let detected_format = detect_cover_format(bytes)
+        .ok_or_else(|| "封面不是支持的 JPG、PNG 或 WEBP 图片。".to_string())?;
+    image_dimensions(bytes, detected_format)
+}
+
 pub(crate) fn cover_payload_dimensions(bytes: &[u8]) -> AppResult<(u32, u32)> {
     let detected_format = detect_cover_format(bytes)
         .ok_or_else(|| "封面不是支持的 JPG、PNG 或 WEBP 图片。".to_string())?;

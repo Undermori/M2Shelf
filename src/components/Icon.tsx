@@ -6,7 +6,7 @@ export type IconName =
   | "folder-open" | "grid" | "image" | "info" | "list" | "more"
   | "book" | "play" | "plus" | "refresh" | "search" | "settings" | "shield"
   | "stop" | "star" | "trash" | "warning" | "work" | "audio" | "subtitle" | "font"
-  | "filter" | "globe" | "tag" | "bookmark" | "eye-off";
+  | "filter" | "globe" | "tag" | "bookmark" | "pin" | "eye-off" | "palette";
 
 interface IconProps extends SVGProps<SVGSVGElement> { name: IconName }
 
@@ -22,6 +22,8 @@ const paths: Record<IconName, ReactNode> = {
   tmdb: <><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M7 12h10M3 8h4m-4 8h4m10-8h4m-4 8h4"/></>,
   book: <><path d="M12 5C9 3 5 3 3 4v15c3-1 6-1 9 1 3-2 6-2 9-1V4c-2-1-6-1-9 1Z"/><path d="M12 5v15"/></>,
   bookmark: <path d="M6 3.5h12v17l-6-4-6 4v-17Z"/>,
+  pin: <><path d="m16 3 5 5-3 1-4 4 1 4-2 2-4-4-6 6 6-6-4-4 2-2 4 1 4-4 1-3Z"/></>,
+  palette: <><path d="M12 3a9 9 0 1 0 0 18h1.5a2.5 2.5 0 0 0 0-5H12a2 2 0 0 1-2-2 2.5 2.5 0 0 1 2.5-2.5H16a5 5 0 0 0 5-5C21 4.6 17 3 12 3Z"/><circle cx="7.5" cy="10.5" r="1" fill="currentColor" stroke="none"/><circle cx="10.5" cy="7.5" r="1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="7.5" r="1" fill="currentColor" stroke="none"/></>,
   check: <path d="m5 12 4 4L19 6"/>,
   "chevron-down": <path d="m5 9 7 7 7-7"/>,
   "chevron-up": <path d="m5 15 7-7 7 7"/>,

@@ -257,6 +257,47 @@ pub fn apply(
     crate::poster_cache::schedule_warmup(db, root);
     Ok(())
 }
+
+/// Applies a verified image payload (from workbench screenshot or workspace file) as a manual cover.
+pub(crate) fn apply_from_bytes(
+    db: &Database,
+    root: &Path,
+    target: Target,
+    bytes: &[u8],
+) -> AppResult<i64> {
+    if bytes.is_empty() || bytes.len() > 24 * 1024 * 1024 {
+        return Err("COVER_SELECTION_INVALID".into());
+    }
+    let operation = cache::begin_cover_cache_operation();
+    let mut c = db.connect()?;
+    let tx = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let node_id = crate::collection::validate(&tx, target)?;
+    if matches!(target, Target::Node(_)) {
+        crate::collection::validate_metadata_node(&tx, node_id)?;
+    }
+    let destination = cache::store_manual_payload(&operation, root, target, bytes)?;
+    match target {
+        Target::Node(id) => {
+            tx.execute(
+                "UPDATE nodes SET cover_source='MANUAL',cover_cache_path=?1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?2",
+                params![destination.to_string_lossy(), id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Target::Book(id) => {
+            tx.execute(
+                "INSERT INTO book_manual_covers(book_id,cover_cache_path) VALUES(?1,?2) ON CONFLICT(book_id) DO UPDATE SET cover_cache_path=excluded.cover_cache_path",
+                params![id, destination.to_string_lossy()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    crate::poster_cache::schedule_warmup(db, root);
+    Ok(node_id)
+}
 pub(crate) fn book_manual(db: &Database, id: i64) -> AppResult<Option<PathBuf>> {
     let c = db.connect()?;
     crate::collection::validate(&c, Target::Book(id))?;

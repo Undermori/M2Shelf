@@ -6,12 +6,16 @@ import type {ReaderSessionPreferences} from './types/readerFeatures';
 import {mpvNoticeTransition,type MpvNoticeState} from './lib/mpvPlaybackState';
 import {NavigationStage, type NavigationDirection} from './components/NavigationStage';
 import {CoverSelector} from './components/CoverSelector';
-import {CommandPalette} from './components/CommandPalette';
+import {CommandPalette, openCommandPalette} from './components/CommandPalette';
 import {ShortcutHelp} from './components/ShortcutHelp';
 import {LibraryDropImport,LibraryPathDialog} from './components/LibraryDropImport';
 import {useCollection} from './lib/collectionState';
 import {OrganizePage} from "./pages/OrganizePage";
-import type {StudioLink} from './lib/openStudio';
+import {flushFreeNotes, hasUnsavedFreeNotes} from './lib/freeNoteSessions';
+import {flushAllNoteDrafts} from './components/NotesLifecycle';
+import {workbenchV2Copy} from './lib/workbenchV2Copy';
+import {openStudio, type StudioLink} from './lib/openStudio';
+import {workspaceCopy} from './lib/workspaceCopy';
 import {DEFAULT_WORKBENCH_SORT_PREFERENCES, type WorkbenchSortPreferences, type WorkbenchSortUpdate} from './types/workbench';
 import type {SearchFilters} from "./types/incremental";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -100,6 +104,45 @@ type NavigationSnapshot = {
 };
 type BrowsingSectionKey = "all" | "search" | "recent" | "favorites" | "organize" | "settings" | `library:${number}`;
 type HydratedNavigation = { snapshot: NavigationSnapshot; favoriteFolders?: FavoriteFolder[] };
+type SavedReloadLocation = {
+  page: AppPage;
+  sectionKey: BrowsingSectionKey;
+  selectedRootId: number | null;
+  workbenchLocation: WorkbenchLocation;
+};
+const RELOAD_LOCATION_KEY = "m2shelf.reload.location.v1";
+
+function saveReloadLocation(state: SavedReloadLocation) {
+  try {
+    window.sessionStorage?.setItem(RELOAD_LOCATION_KEY, JSON.stringify(state));
+  } catch {
+    // Private/restricted storage is ignored safely.
+  }
+}
+
+function consumeReloadLocation(): SavedReloadLocation | null {
+  try {
+    const raw = window.sessionStorage?.getItem(RELOAD_LOCATION_KEY);
+    if (!raw) return null;
+    window.sessionStorage.removeItem(RELOAD_LOCATION_KEY);
+    const parsed = JSON.parse(raw) as Partial<SavedReloadLocation> | null;
+    if (!parsed || typeof parsed.page !== "string") return null;
+    if (!["all", "search", "recent", "favorites", "organize", "settings", "library"].includes(parsed.page)) return null;
+    const wb = parsed.workbenchLocation;
+    const view = wb && ["notes", "gallery", "files"].includes(wb.view) ? wb.view : "notes";
+    const workspace = wb?.workspace && typeof wb.workspace.relativeDir === "string"
+      ? { folderId: typeof wb.workspace.folderId === "number" ? wb.workspace.folderId : null, relativeDir: wb.workspace.relativeDir }
+      : { folderId: null, relativeDir: "" };
+    return {
+      page: parsed.page as AppPage,
+      sectionKey: typeof parsed.sectionKey === "string" ? parsed.sectionKey as BrowsingSectionKey : (parsed.page === "library" && typeof parsed.selectedRootId === "number" ? `library:${parsed.selectedRootId}` : parsed.page as BrowsingSectionKey),
+      selectedRootId: typeof parsed.selectedRootId === "number" ? parsed.selectedRootId : null,
+      workbenchLocation: { view, workspace, ...(wb?.gallery ? { gallery: wb.gallery } : {}) },
+    };
+  } catch {
+    return null;
+  }
+}
 
 const idleUpdateStatus: UpdateDownloadStatus = {
   phase: "IDLE",
@@ -542,6 +585,21 @@ function App() {
     setToasts((items) => [...items, { id, text, kind }].slice(-4));
     return id;
   }, []);
+
+  const [noteFocused, setNoteFocused] = useState(false);
+  const [canNoteFocus, setCanNoteFocus] = useState(false);
+  const noteLeaveGeneration = useRef(0);
+  // Only the latest requested destination may continue after an asynchronous save.
+  const deferNoteNavigation = useCallback((resume: () => void): boolean => {
+    const generation = ++noteLeaveGeneration.current;
+    if (!hasUnsavedFreeNotes()) return false;
+    void flushFreeNotes().then(ok => {
+      if (generation !== noteLeaveGeneration.current) return;
+      if (ok) resume();
+      else toast(workbenchV2Copy[language].draftUnsaved, 'error');
+    });
+    return true;
+  }, [language, toast]);
 
   const applySettingsAppearance = useCallback((settings: AppSettings) => {
     if (settingsAppearanceRef.current.allResourcesFlattened !== settings.allResourcesFlattened) {
@@ -1292,7 +1350,8 @@ function App() {
     };
   }, []);
 
-  const selectRoot = useCallback(async (rootId: number, recordHistory = true, destination?:BookDestination, direction: NavigationDirection = 'section') => {
+  const selectRoot = useCallback(async (rootId: number, recordHistory = true, destination?:BookDestination, direction: NavigationDirection = 'section'): Promise<void> => {
+    if (deferNoteNavigation(() => void selectRoot(rootId, recordHistory, destination, direction))) return;
     const returnSnapshot = recordHistory ? captureNavigation() : null;
     const requestGeneration = ++navigationGeneration.current;
     invalidateFavoritesLoads();
@@ -1300,6 +1359,7 @@ function App() {
     try {
       const next = await api.browse(rootId, null);
       if (requestGeneration !== navigationGeneration.current) return;
+      if (deferNoteNavigation(() => void selectRoot(rootId, recordHistory, destination, direction))) return;
       if (returnSnapshot) rememberNavigation(returnSnapshot, direction);
       else setNavDirection(direction);
       if(destination)window.history.replaceState({...window.history.state,smartMixed:{root:rootId,destination,depth:1,scrollTop:0}},'');
@@ -1321,7 +1381,7 @@ function App() {
     finally {
       if (requestGeneration === navigationGeneration.current) setContentLoading(false);
     }
-  }, [captureNavigation, invalidateFavoritesLoads, queueScroll, rememberNavigation, toast]);
+  }, [deferNoteNavigation, captureNavigation, invalidateFavoritesLoads, queueScroll, rememberNavigation, toast]);
 
   const seekPreviousNavigation=useCallback((matches:(snapshot:NavigationSnapshot)=>boolean)=>{
     if(historySeek.current!==null)return true;
@@ -1335,7 +1395,8 @@ function App() {
     return false;
   },[]);
 
-  const navigateRootSection = useCallback((rootId: number) => {
+  const navigateRootSection = useCallback((rootId: number): void => {
+    if (deferNoteNavigation(() => navigateRootSection(rootId))) return;
     const current = captureNavigation();
     const targetKey: BrowsingSectionKey = `library:${rootId}`;
     if (browsingSectionKey(current) === targetKey) {
@@ -1359,6 +1420,7 @@ function App() {
     void hydrateNavigationSnapshot(previous)
       .then(({ snapshot }) => {
         if (requestGeneration !== navigationGeneration.current) return;
+        if (deferNoteNavigation(() => navigateRootSection(rootId))) return;
         rememberNavigation(captureNavigationRef.current());
         sectionSnapshots.current.set(targetKey, snapshot);
         restoreSectionNavigation(snapshot);
@@ -1366,9 +1428,10 @@ function App() {
       .catch((error) => {
         if (requestGeneration === navigationGeneration.current) toast(errorMessage(error), "error");
       });
-  }, [captureNavigation, hydrateNavigationSnapshot, invalidateFavoritesLoads, rememberNavigation, restoreSectionNavigation, seekPreviousNavigation, selectRoot, toast]);
+  }, [deferNoteNavigation, captureNavigation, hydrateNavigationSnapshot, invalidateFavoritesLoads, rememberNavigation, restoreSectionNavigation, seekPreviousNavigation, selectRoot, toast]);
 
-  const navigate = useCallback((next: AppPage) => {
+  const navigate = useCallback((next: AppPage): void => {
+    if (deferNoteNavigation(() => navigate(next))) return;
     if(next==='library')return;
     const current=captureNavigation(),targetKey:BrowsingSectionKey=next;
     const requestGeneration=++navigationGeneration.current;
@@ -1384,8 +1447,9 @@ function App() {
       return;
     }
     const previous=sectionSnapshots.current.get(targetKey);
-    const commit=(snapshot?:NavigationSnapshot,folders?:FavoriteFolder[])=>{
+    const commit=(snapshot?:NavigationSnapshot,folders?:FavoriteFolder[]):void=>{
       if(requestGeneration!==navigationGeneration.current)return;
+      if(deferNoteNavigation(()=>commit(snapshot,folders)))return;
       rememberNavigation(captureNavigationRef.current(),'section');
       if(folders)setFavoriteFolders(folders);
       if(snapshot){sectionSnapshots.current.set(targetKey,snapshot);restoreSectionNavigation(snapshot);return;}
@@ -1405,7 +1469,7 @@ function App() {
     }else if(next==='recent'){
       void recentActivity.ensureFresh().then(()=>commit()).catch(error=>{if(requestGeneration===navigationGeneration.current)toast(errorMessage(error),'error');});
     }else commit();
-  },[captureNavigation,hydrateNavigationSnapshot,invalidateFavoritesLoads,loadAllResources,loadFavoriteFolders,recentActivity,queueScroll,rememberNavigation,restoreSectionNavigation,seekPreviousNavigation,toast]);
+  },[deferNoteNavigation,captureNavigation,hydrateNavigationSnapshot,invalidateFavoritesLoads,loadAllResources,loadFavoriteFolders,recentActivity,queueScroll,rememberNavigation,restoreSectionNavigation,seekPreviousNavigation,toast]);
 
   const changeWorkbenchLocation=useCallback((next:WorkbenchLocation,mode:'push'|'replace'|'parent'='push')=>{
     const current=captureNavigationRef.current();
@@ -1430,7 +1494,73 @@ function App() {
     return () => window.removeEventListener('m2shelf-open-studio', open);
   }, [navigate, page]);
 
-  const openFavoriteFolder = useCallback(async (folderId: number) => {
+  // Activate the native Windows directory watcher only while the Workbench is open.
+  useEffect(() => {
+    if (!desktopAvailable || !initialized || typeof api.setWorkbenchWatchActive !== 'function') return;
+    const active = page === 'organize';
+    void api.setWorkbenchWatchActive(active).catch(() => undefined);
+    return () => {
+      if (active) void api.setWorkbenchWatchActive(false).catch(() => undefined);
+    };
+  }, [initialized, page]);
+
+  // Preserve the active location across an explicit WebView reload without changing cold-start behavior.
+  const reloadStateRef = useRef<SavedReloadLocation>({ page, sectionKey, selectedRootId, workbenchLocation });
+  reloadStateRef.current = { page, sectionKey, selectedRootId, workbenchLocation };
+  useEffect(() => {
+    const persist = () => {
+      saveReloadLocation(reloadStateRef.current);
+    };
+    window.addEventListener('beforeunload', persist);
+    return () => window.removeEventListener('beforeunload', persist);
+  }, []);
+
+  const reloadRestoredRef = useRef(false);
+  useEffect(() => {
+    if (!initialized || rootsLoading || reloadRestoredRef.current) return;
+    reloadRestoredRef.current = true;
+    if (desktopAvailable && roots.length === 0) return;
+    const saved = consumeReloadLocation();
+    if (!saved || saved.page === 'all') return;
+    if (saved.page === 'organize') {
+      visitedWorkbench.current = true;
+      setWorkbenchLocation(saved.workbenchLocation);
+      setSectionKey('organize');
+      setPage('organize');
+      return;
+    }
+    if (saved.page === 'library') {
+      if (saved.selectedRootId != null && roots.some(r => r.id === saved.selectedRootId)) {
+        void selectRoot(saved.selectedRootId, false);
+      }
+      return;
+    }
+    if (saved.page === 'settings') {
+      visitedSettings.current = true;
+      setSectionKey('settings');
+      setPage('settings');
+      return;
+    }
+    if (saved.page === 'favorites') {
+      setSectionKey('favorites');
+      setPage('favorites');
+      void loadFavoriteFolders().catch(() => undefined);
+      return;
+    }
+    if (saved.page === 'recent') {
+      setSectionKey('recent');
+      setPage('recent');
+      void recentActivity.ensureFresh().catch(() => undefined);
+      return;
+    }
+    if (saved.page === 'search') {
+      setSectionKey('search');
+      setPage('search');
+    }
+  }, [initialized, loadFavoriteFolders, recentActivity, roots, rootsLoading, selectRoot]);
+
+  const openFavoriteFolder = useCallback(async (folderId: number): Promise<void> => {
+    if (deferNoteNavigation(() => void openFavoriteFolder(folderId))) return;
     const returnSnapshot = captureNavigation();
     const requestGeneration = ++navigationGeneration.current;
     invalidateFavoritesLoads();
@@ -1439,6 +1569,7 @@ function App() {
     try {
       const nodes = await api.listFavoriteFolderNodes(folderId);
       if (requestGeneration !== navigationGeneration.current || nodesRequestGeneration !== favoriteNodesLoadGeneration.current) return;
+      if (deferNoteNavigation(() => void openFavoriteFolder(folderId))) return;
       rememberNavigation(returnSnapshot);
       setPage("favorites");
       setSelectedFavoriteFolderId(folderId);
@@ -1451,7 +1582,7 @@ function App() {
     } finally {
       endFavoritesLoading(loadingRequest);
     }
-  }, [beginFavoritesLoading, captureNavigation, endFavoritesLoading, invalidateFavoritesLoads, queueScroll, rememberNavigation, toast]);
+  }, [deferNoteNavigation, beginFavoritesLoading, captureNavigation, endFavoritesLoading, invalidateFavoritesLoads, queueScroll, rememberNavigation, toast]);
 
   useEffect(() => {
     if (initialized && desktopAvailable && selectedRootId && page === "library" && !detail && !browseData && !contentLoading) void selectRoot(selectedRootId, false);
@@ -1463,7 +1594,8 @@ function App() {
     }
   }, [allResources, allResourcesLoading, initialized, mainWindowShown, loadAllResources, page, toast]);
 
-  const openNode = useCallback(async (node: MediaNode) => {
+  const openNode = useCallback(async (node: MediaNode): Promise<void> => {
+    if (deferNoteNavigation(() => void openNode(node))) return;
     const returnSnapshot = captureNavigation();
     const opensDetail = node.nodeType === "WORK" || node.nodeType === "AUTO_WORK" || node.nodeType === "CONTAINER";
     const requestGeneration = ++navigationGeneration.current;
@@ -1473,6 +1605,7 @@ function App() {
       if (opensDetail) {
         const next = await api.nodeDetail(node.id, node.workView);
         if (requestGeneration !== navigationGeneration.current) return;
+        if (deferNoteNavigation(() => void openNode(node))) return;
         rememberNavigation(returnSnapshot);
         setPage("library");
         setSelectedRootId(node.libraryRootId);
@@ -1481,6 +1614,7 @@ function App() {
       } else {
         const next = await api.browse(node.libraryRootId, node.id);
         if (requestGeneration !== navigationGeneration.current) return;
+        if (deferNoteNavigation(() => void openNode(node))) return;
         rememberNavigation(returnSnapshot);
         setPage("library");
         setSelectedRootId(node.libraryRootId);
@@ -1496,7 +1630,7 @@ function App() {
     finally {
       if (requestGeneration === navigationGeneration.current) setContentLoading(false);
     }
-  }, [captureNavigation, invalidateFavoritesLoads, queueScroll, rememberNavigation, toast]);
+  }, [deferNoteNavigation, captureNavigation, invalidateFavoritesLoads, queueScroll, rememberNavigation, toast]);
 
   const openBreadcrumb = useCallback(async (nodeId: number, recordHistory = true) => {
     const returnSnapshot = recordHistory ? captureNavigation() : null;
@@ -1530,7 +1664,8 @@ function App() {
   }, [captureNavigation, invalidateFavoritesLoads, queueScroll, rememberNavigation, toast]);
 
   const goRoot = useCallback((recordHistory = true) => { if (selectedRootId) void selectRoot(selectedRootId, recordHistory, undefined, 'backward'); }, [selectRoot, selectedRootId]);
-  const goBack = useCallback(() => {
+  const goBack = useCallback((): void => {
+    if (deferNoteNavigation(goBack)) return;
     if(document.querySelector('[aria-modal="true"],dialog[open]'))return;
     if(!window.dispatchEvent(new Event('m2shelf-logical-back',{cancelable:true})))return;
     const current=captureNavigationRef.current();
@@ -1554,7 +1689,7 @@ function App() {
     const breadcrumbs = detail?.breadcrumbs ?? browseData?.breadcrumbs ?? [];
     const parent = breadcrumbs.length > 1 ? breadcrumbs[breadcrumbs.length - 2] : null;
     if (parent) void openBreadcrumb(parent.id, false);
-  }, [browseData?.breadcrumbs, changeWorkbenchLocation, detail?.breadcrumbs, invalidateFavoritesLoads, openBreadcrumb, page, rememberNavigation, restoreSectionNavigation, seekPreviousNavigation]);
+  }, [deferNoteNavigation, browseData?.breadcrumbs, changeWorkbenchLocation, detail?.breadcrumbs, invalidateFavoritesLoads, openBreadcrumb, page, rememberNavigation, restoreSectionNavigation, seekPreviousNavigation]);
 
   useEffect(() => {
     window.history.replaceState(
@@ -1618,6 +1753,14 @@ function App() {
         window.history.go(direction);
         return;
       }
+      if (hasUnsavedFreeNotes()) {
+        event.stopImmediatePropagation();
+        const direction = targetIndex < historyCursor.current ? 1 : -1;
+        guard.returning = {snapshot: null, sequence: historyTrail.current[historyCursor.current], direction,
+          resume: () => { if (!deferNoteNavigation(() => window.history.go(-direction))) window.history.go(-direction); }};
+        window.history.go(direction);
+        return;
+      }
       const previous = navigationSnapshots.current.get(state.sequence);
       if (!previous) return;
       const leaving=captureNavigationRef.current();
@@ -1674,7 +1817,16 @@ function App() {
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!event.defaultPrevented && !event.isComposing && event.altKey && !event.ctrlKey && !event.metaKey && event.key === "ArrowLeft") {
+      if (
+        !event.defaultPrevented &&
+        !event.isComposing &&
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        event.key === "ArrowLeft" &&
+        !document.querySelector('[aria-modal="true"], dialog[open]') &&
+        !(event.target instanceof HTMLElement && event.target.closest('input, textarea, select, [contenteditable="true"]'))
+      ) {
         event.preventDefault();
         goBack();
       }
@@ -1977,7 +2129,8 @@ function App() {
     setBangumiNode(node);
   }, [t, toast]);
 
-  const openSearch = useCallback((query: string, rootId: number | null) => {
+  const openSearch = useCallback((query: string, rootId: number | null): void => {
+    if (deferNoteNavigation(() => openSearch(query, rootId))) return;
     navigationGeneration.current += 1;
     invalidateFavoritesLoads();
     setContentLoading(false);
@@ -1987,7 +2140,7 @@ function App() {
     setSearchRootId(rootId);
     setPage("search");setSectionKey("search");
     queueScroll(0);
-  }, [captureNavigation, invalidateFavoritesLoads, queueScroll, rememberNavigation]);
+  }, [deferNoteNavigation, captureNavigation, invalidateFavoritesLoads, queueScroll, rememberNavigation]);
 
   const nodeAction = async (action: NodeAction, node: MediaNode): Promise<void> => {
     if (node.workView && !["bangumi", "retry-cover", "clear-bangumi"].includes(action)) {
@@ -2086,7 +2239,7 @@ function App() {
 
   const selectedRoot = useMemo(() => roots.find((root) => root.id === selectedRootId) ?? null, [roots, selectedRootId]);
   const ActiveDetailPage=['COMIC','EBOOK','DOUJIN','ARTBOOK'].includes(detail?.node.mediaKind??'')?ComicDetailPage:WorkDetailPage;
-  const openComic=(book:ComicBook,list?:ComicBook[])=>{setReaderBookList(list&&list.length<=4096?[...list]:undefined);rememberNavigation(captureNavigation());setReaderPreferences(undefined);setReaderBookId(book.id);};
+  const openComic=(book:ComicBook,list?:ComicBook[]):void=>{if(deferNoteNavigation(()=>openComic(book,list)))return;setReaderBookList(list&&list.length<=4096?[...list]:undefined);rememberNavigation(captureNavigation());setReaderPreferences(undefined);setReaderBookId(book.id);};
   const openBookEntry=(entry:BookCollectionEntry)=>{
     if(entry.group?.kind==='WORK'&&entry.group.books.length===1)openComic(entry.group.books[0]);
     else void selectRoot(entry.root.id,true,{category:entry.group?'':entry.path,group:entry.group?.id??null});
@@ -2141,11 +2294,50 @@ function App() {
   useEffect(()=>{if(allResources)void collection?.refresh();},[allResources,collection?.refresh]);
   const readerProgress=useCallback(()=>{window.dispatchEvent(new Event('m2shelf-progress-changed'));void loadRecentlyWatched();},[loadRecentlyWatched]);
   useEffect(()=>{if(pathDialogOpen||pendingRootAdd||rootAddBusy||scan||!folderQueue.length)return;setPendingRootAdd({path:folderQueue[0],onboarding:false,playerPath:null});setFolderQueue(q=>q.slice(1));},[pathDialogOpen,pendingRootAdd,rootAddBusy,scan,folderQueue]);
+  const reloadWithNotes = useCallback(async () => {
+    if (document.querySelector('[aria-modal="true"],dialog[open],[data-unsaved-edit="true"]')) return;
+    try {
+      await flushSettings();
+      if (!await flushAllNoteDrafts()) { toast(workbenchV2Copy[language].draftUnsaved, 'error'); return; }
+      saveReloadLocation(reloadStateRef.current); window.location.reload();
+    }
+    catch (error) { toast(errorMessage(error), 'error'); }
+  }, [flushSettings, language, toast]);
   useEffect(()=>{
     const onGlobalKeyDown=(e:KeyboardEvent)=>{
       if(e.defaultPrevented||e.isComposing||readerBookId!==null||document.querySelector('[aria-modal="true"],dialog[open]'))return;
+      if (!e.altKey && !e.metaKey && (e.key === 'F5' || (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'r'))) {
+        if (e.ctrlKey && e.target instanceof HTMLElement && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
+        e.preventDefault();
+        if (initialized && readerBookId === null && !scan && !rootAddBusy && !matchBusy && !favoriteBusy && !['APPLYING','DOWNLOADING'].includes(updateDownloadStatus.phase)) void reloadWithNotes();
+        return;
+      }
+      if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && e.key === ',') {
+        if (initialized && !showOnboarding) {
+          e.preventDefault();
+          navigate('settings');
+        }
+        return;
+      }
+      if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'o') {
+        if (desktopAvailable && initialized && !showOnboarding && !rootAddBusy && !dialogBusy && !matchBusy && !favoriteBusy) {
+          e.preventDefault();
+          openStudio({view: 'notes', action: 'open-external'});
+        }
+        return;
+      }
+      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'f') {
+        if (initialized && !showOnboarding) {
+          e.preventDefault();
+          navigate('search');
+          window.requestAnimationFrame(() => contentScrollRef.current?.querySelector<HTMLInputElement>('.search-toolbar .search-field input')?.focus());
+        }
+        return;
+      }
       if(e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.shiftKey&&e.key.toLowerCase()==='f'){
-        const input=contentScrollRef.current?.querySelector<HTMLInputElement>('.page-toolbar .search-field input, .search-toolbar .search-field input');
+        const noteScope = Array.from(document.querySelectorAll<HTMLElement>('[data-note-find-scope]')).find(element => !element.closest('[hidden]'));
+        if (noteScope) { e.preventDefault(); noteScope.dispatchEvent(new Event('m2shelf:notes-find')); return; }
+        const input=Array.from(contentScrollRef.current?.querySelectorAll<HTMLInputElement>('.page-toolbar .search-field input, .search-toolbar .search-field input, .studio-search input')??[]).find(el=>!el.closest('[hidden]'));
         e.preventDefault();
         if(input){input.focus();input.select();}
         else{navigate('search');window.requestAnimationFrame(()=>contentScrollRef.current?.querySelector<HTMLInputElement>('.search-toolbar .search-field input')?.focus());}
@@ -2159,25 +2351,46 @@ function App() {
     };
     window.addEventListener('keydown',onGlobalKeyDown);
     return()=>window.removeEventListener('keydown',onGlobalKeyDown);
-  },[batchContext,changeEditMode,context,editMode,navigate,readerBookId,rootContext]);
+  },[batchContext,changeEditMode,context,dialogBusy,editMode,favoriteBusy,initialized,matchBusy,navigate,readerBookId,reloadWithNotes,rootAddBusy,rootContext,scan,showOnboarding,updateDownloadStatus.phase]);
   const quickActions=[
     {id:'all',label:t('sidebar.allResources'),run:()=>navigate('all')},
     {id:'search',label:t('common.search'),run:()=>navigate('search')},
     {id:'recent',label:t('sidebar.recentlyWatched'),run:()=>navigate('recent')},
+    {id:'favorites',label:t('sidebar.favorites'),run:()=>navigate('favorites')},
     {id:'organize',label:t('studio.title'),run:()=>navigate('organize')},
+    {id:'organize-notes',label:`${t('studio.title')} · ${t('studio.notes')}`,run:()=>openStudio({view:'notes'})},
+    {id:'organize-gallery',label:`${t('studio.title')} · ${t('studio.gallery')}`,run:()=>openStudio({view:'gallery'})},
+    {id:'organize-files',label:`${t('studio.title')} · ${workspaceCopy[language].title}`,run:()=>openStudio({view:'files'})},
     {id:'settings',label:t('sidebar.settings'),run:()=>navigate('settings')},
+    ...(desktopAvailable&&!rootAddBusy?[
+      {id:'add-library-folder',label:t('menu.addLibraryFolder'),run:()=>void addRoot()},
+      {id:'add-workbench-note-folder',label:t('menu.addNoteFolder'),run:()=>openStudio({view:'notes',action:'add-folder'})},
+    ]:[]),
     ...(selectedRoot&&!scan?[{id:'scan',label:t('settings.scanNamed',{name:selectedRoot.displayName}),run:()=>{void startScan(selectedRoot.id);}}]:[]),
     ...roots.map(root=>({id:`root-${root.id}`,label:root.displayName,run:()=>navigateRootSection(root.id)}))
   ];
   const titlebar=<><ShortcutHelp enabled={initialized&&!showOnboarding}/><WindowTitlebar actions={{
     back:goBack,canBack:initialized&&!showOnboarding&&(historyCursor.current>0||(detail?.breadcrumbs??browseData?.breadcrumbs??[]).length>1),reader:readerBookId===null?null:readerMenuActions,
-    reload:()=>{if(document.querySelector('[aria-modal="true"],dialog[open],[data-unsaved-edit="true"]'))return;void flushSettings().then(()=>window.location.reload()).catch(error=>toast(errorMessage(error),'error'));},
+    reload:()=>void reloadWithNotes(),
     canReload:initialized&&readerBookId===null&&!scan&&!rootAddBusy&&!matchBusy&&!favoriteBusy&&updateDownloadStatus.phase!=='APPLYING'&&updateDownloadStatus.phase!=='DOWNLOADING',
-    addRoot:()=>void addRoot(),revealRoot:()=>{if(selectedRoot)void api.openRootInExplorer(selectedRoot.id).catch(error=>toast(errorMessage(error),'error'));},navigate,
+    addRoot:()=>void addRoot(),
+    addNoteFolder:()=>openStudio({view:'notes',action:'add-folder'}),
+    openExternalMarkdown:()=>openStudio({view:'notes',action:'open-external'}),
+    scanLibrary:()=>void startScan(page==='library'&&selectedRoot?selectedRoot.id:undefined),
+    hasSelectedRoot:page==='library'&&Boolean(selectedRoot),
+    hasDetail:Boolean(detail),
+    canScan:desktopAvailable&&initialized&&!showOnboarding&&readerBookId===null&&roots.length>0&&!scan&&!rootAddBusy&&!matchBusy&&!favoriteBusy,
+    revealRoot:()=>{if(detail)void api.openInExplorer(detail.node.id).catch(error=>toast(errorMessage(error),'error'));else if(selectedRoot)void api.openRootInExplorer(selectedRoot.id).catch(error=>toast(errorMessage(error),'error'));},
+    navigate,
+    openPalette:openCommandPalette,
+    canPalette:initialized&&!showOnboarding&&readerBookId===null&&!rootAddBusy&&!dialogBusy&&!matchBusy&&!favoriteBusy&&updateDownloadStatus.phase!=='APPLYING',
+    toggleNoteFocus:()=>openStudio({view:'notes',action:'toggle-focus'}),
+    canNoteFocus:page==='organize'&&canNoteFocus&&readerBookId===null,
+    noteFocused:page==='organize'&&noteFocused,
     about:()=>{navigate('settings');setAboutRequest(value=>value+1);},checkUpdate:()=>void checkForUpdate(true),
     official:()=>{if(bootstrap?.websiteUrl)void api.openExternalUrl(bootstrap.websiteUrl).catch(error=>toast(errorMessage(error),'error'));},
     setView:setViewMode,canBrowse:initialized&&!showOnboarding&&readerBookId===null,canAdd:initialized&&!rootAddBusy&&readerBookId===null,
-    canReveal:page==='library'&&!!selectedRoot&&readerBookId===null,canView:readerBookId===null&&!detail&&page!=='settings',
+    canReveal:desktopAvailable&&readerBookId===null&&((page==='library'&&Boolean(selectedRoot))||Boolean(detail)),canView:readerBookId===null&&!detail&&page!=='settings',
     canCheck:initialized&&readerBookId===null&&updateDownloadStatus.phase!=='CHECKING'&&updateDownloadStatus.phase!=='DOWNLOADING'&&updateDownloadStatus.phase!=='APPLYING',viewMode
   }}/></>;
   const updateUi = <>
@@ -2192,7 +2405,7 @@ function App() {
   if(readerBookId!==null)return <>{titlebar}<div className="reader-session"><NavigationStage animateInitial className="reader-stage" direction={navDirection} navigationKey={`reader:${readerBookId}`}><Suspense fallback={<LoadingState label={t("comic.loading")}/>}><ComicReaderPage key={readerBookId} bookId={readerBookId} readingList={readerBookList} preferences={readerPreferences} onNextBook={(book,preferences)=>{setReaderPreferences(preferences);setReaderBookId(book.id);}} onBack={readerBack} onProgress={readerProgress} onMenuActions={setReaderMenuActions}/></Suspense></NavigationStage></div><ToastStack toasts={toasts} onDismiss={id=>setToasts(items=>items.filter(item=>item.id!==id))}/></>;
 
   return (
-    <>{titlebar}<CommandPalette enabled={initialized&&!showOnboarding&&!rootAddBusy&&!dialogBusy&&!matchBusy&&!favoriteBusy&&updateDownloadStatus.phase!=="APPLYING"} actions={quickActions} onHit={hit=>hit.comicBook?openComic(hit.comicBook):void openNode(hit.node)}/><div className="app-shell">
+    <>{titlebar}<CommandPalette enabled={initialized&&!showOnboarding&&!rootAddBusy&&!dialogBusy&&!matchBusy&&!favoriteBusy&&updateDownloadStatus.phase!=="APPLYING"} actions={quickActions} onHit={hit=>hit.comicBook?openComic(hit.comicBook):void openNode(hit.node)}/><div className={`app-shell${noteFocused && page === "organize" ? " is-note-focused" : ""}`}>
       <Sidebar page={sectionKey.startsWith("library:")?"library":sectionKey as AppPage} roots={roots} selectedRootId={sectionKey.startsWith("library:")?Number(sectionKey.slice(8)):null} loading={rootsLoading} onNavigate={navigate} onSelectRoot={navigateRootSection} onAddRoot={() => void addRoot()} onRootMenu={(event, root) => setRootContext({ root, ...menuPoint(event) })} projectCount={projectCount} />
       <ScrollCommitBoundary scrollRef={contentScrollRef} pending={pendingScrollTop} ready={!((page === "all" && allResourcesLoading) || (page === "recent" && recentlyWatchedLoading) || (page === "favorites" && favoritesLoading) || (page === "library" && contentLoading))}>
       <main className="main-content">
@@ -2207,7 +2420,7 @@ function App() {
           {page === "library" && selectedRoot && !detail && <BrowsePage onLogicalCount={updateLogicalCount} onReadComic={openComic} onNodeAction={(action,node)=>void nodeAction(action,node)} data={browseData} currentNode={currentNode} loading={contentLoading} viewMode={viewMode} onViewMode={setViewMode} filter={browseFilter} onFilter={setBrowseFilter} tagFilterId={browseTagFilterId} onTagFilter={setBrowseTagFilterId} sort={browseSort} onSort={changeBrowseSort} onRoot={goRoot} onBreadcrumb={(id) => void openBreadcrumb(id)} onOpenNode={openNode} onMenu={openNodeMenu} onBangumi={requestBangumi} onRetryCover={retryCover} onPlay={(file) => play(file)} onRevealMedia={(file) => void revealMedia(file)} onOpenResource={(file) => void openResource(file)} onRevealResource={(file) => void revealResource(file)} onScan={() => void startScan(selectedRoot.id, currentNode?.id)} onAddRoot={() => void addRoot()} coverRevision={coverRevision} editMode={editMode} selectedNodeIds={selectedNodeIds} matchBusy={matchBusy || favoriteBusy || Boolean(scan)} onEditMode={changeEditMode} onToggleSelection={toggleNodeSelection} onSelectAll={selectNodeIds} onClearSelection={clearNodeSelection} onBatchTags={() => setBatchTagsOpen(true)} onBatchFavorites={() => setFavoriteAssignmentNodeIds([...selectedNodeIds])} onBatchMenu={openBatchMenu} onMatch={(nodeIds, rematch) => void matchExisting(nodeIds, rematch)} />}
           {page === "library" && selectedRoot && detail && <ActiveDetailPage onReadComic={openComic} onOpenBangumi={() => { void api.openBangumiSubject(detail.node.id).catch(error => toast(errorMessage(error), "error")); }} detail={detail} loading={contentLoading} rootLabel={selectedRoot.displayName} onRoot={goRoot} onBreadcrumb={(id) => void openBreadcrumb(id)} onBack={goBack} onBangumi={() => requestBangumi(detail.node)} onRetryCover={(failed) => void retryCover(detail.node, failed)} onRetryCoverNode={(node, failed) => void retryCover(node, failed)} onClearBangumi={() => void nodeAction("clear-bangumi", detail.node)} onReveal={() => void nodeAction("explorer", detail.node)} onPlay={(file) => play(file)} onRevealMedia={(file) => void revealMedia(file)} onOpenResource={(file) => void openResource(file)} onRevealResource={(file) => void revealResource(file)} onOpenChild={(node) => void openNode(node)} onBangumiNode={requestBangumi} onMenu={(event, node) => setContext({ node, ...menuPoint(event) })} coverRevision={coverRevision} viewState={detailViewState} onViewStateChange={patch => setDetailViewState(current => ({ ...current, ...patch }))} />}
           {page === "search" && <SearchPage sourceFilter={searchSource} onSourceFilterChange={setSearchSource} filters={searchFilters} onFiltersChange={setSearchFilters} initialQuery={searchQuery} rootId={searchRootId} roots={roots} onRootChange={id=>{setSearchRootId(id);setSearchFilters(f=>({...f,scanRootId:undefined}));}} onQueryChange={setSearchQuery} onOpen={(hit: SearchHit) => hit.comicBook ? openComic(hit.comicBook) : void openNode(hit.node)} onError={(message) => toast(message, "error")} onResultsReady={applyPendingScroll} coverRevision={coverRevision} />}
-          {visitedWorkbench.current&&<div hidden={page!=="organize"}><OrganizePage onContentReady={applyPendingScroll} active={page==="organize"} location={workbenchLocation} onLocationChange={changeWorkbenchLocation} sortPreferences={workbenchSort} onSortPreferenceChange={changeWorkbenchSort} roots={roots} refreshKey={tidyRevision} revision={coverRevision} busy={matchBusy||Boolean(scan)} onOpenTarget={async(target,nodeId)=>{const id=nodeId??(target.kind==='NODE'?target.id:null);if(id===null)throw new Error(t('studio.loadFailed'));const result=await api.nodeDetail(id);await openNode(result.node);}} onError={message=>toast(message,'error')}/></div>}
+          {visitedWorkbench.current&&<div hidden={page!=="organize"}><OrganizePage onFocusModeChange={setNoteFocused} onNoteFocusAvailableChange={setCanNoteFocus} onContentReady={applyPendingScroll} active={page==="organize"} location={workbenchLocation} onLocationChange={changeWorkbenchLocation} sortPreferences={workbenchSort} onSortPreferenceChange={changeWorkbenchSort} roots={roots} refreshKey={tidyRevision} revision={coverRevision} busy={matchBusy||Boolean(scan)} onOpenTarget={async(target,nodeId)=>{const id=nodeId??(target.kind==='NODE'?target.id:null);if(id===null)throw new Error(t('studio.loadFailed'));const result=await api.nodeDetail(id);await openNode(result.node);}} onError={message=>toast(message,'error')}/></div>}
           {visitedSettings.current && <div hidden={page!=="settings"}><SettingsPage active={page==='settings'} onScanAdded={rootId=>{openSearch("",rootId);setSearchFilters({scanRootId:rootId});}} aboutRequest={aboutRequest} onRootPolicy={async(root,enabled)=>{try{const updated=await api.setRootAutoBangumi(root.id,enabled);setRoots(current=>current.map(item=>item.id===root.id?{...item,autoBangumi:updated.autoBangumi}:item));toast(t('library.policySaved'),'success');}catch(error){toast(errorMessage(error),'error');}}} onIgnoreScanWarnings={root=>{void api.setLibraryScanWarningsIgnored(root.id,!root.scanHealth?.warningsIgnored).then(()=>loadRoots()).catch(e=>toast(errorMessage(e),'error'));}} onHiddenNodes={() => setHiddenNodesOpen(true)} roots={roots} bootstrap={bootstrap} onAddRoot={() => void addRoot()} onRemoveRoot={removeRoot} onScanRoot={(root) => void startScan(root.id)} updateDownloadStatus={updateDownloadStatus} onCheckForUpdate={() => { if (updateCheckResult?.update && updateDownloadStatus.phase !== "CHECKING" && updateDownloadStatus.phase !== "DOWNLOADING" && updateDownloadStatus.phase !== "APPLYING") { setUpdateDialogOpen(true); setUpdateInstallRequest(0); } else { void checkForUpdate(true); } }} onError={(message) => toast(message, "error")} onSuccess={(message) => toast(message, "success")} /></div>}
           </NavigationStage>
         </div>

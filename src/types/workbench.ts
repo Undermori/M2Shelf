@@ -33,8 +33,9 @@ export interface ScreenshotImage {
   mime: string; width: number; height: number; note: string; tags: string[]; starred: boolean; target: CollectionTarget | null; ownTarget?: CollectionTarget | null; targetTitle?:string|null; nodeId?: number | null;
 }
 export type ScreenshotSort = 'MODIFIED' | 'NAME' | 'SIZE';
-export interface ScreenshotSession {folderId:string;query:string;target:CollectionTarget|null;stars:boolean;density:string;sort:ScreenshotSort;descending:boolean;tag:string|null;offset:number;}
-export interface ScreenshotQuery {sort?: ScreenshotSort; descending?: boolean; folderId: number | null; query: string; target: CollectionTarget | null; starredOnly: boolean; offset: number; limit: number; tag?: string | null;}
+export type ScreenshotOrientation = 'ALL' | 'LANDSCAPE' | 'PORTRAIT' | 'SQUARE';
+export interface ScreenshotSession {folderId:string;query:string;target:CollectionTarget|null;stars:boolean;unlinked?:boolean;untagged?:boolean;orientation?:ScreenshotOrientation;density:string;sort:ScreenshotSort;descending:boolean;tag:string|null;offset:number;}
+export interface ScreenshotQuery {sort?: ScreenshotSort; descending?: boolean; folderId: number | null; query: string; target: CollectionTarget | null; starredOnly: boolean; unlinkedOnly?: boolean; untaggedOnly?: boolean; orientation?: ScreenshotOrientation; offset: number; limit: number; tag?: string | null;}
 export interface ScreenshotLocation {image: ScreenshotImage; offset: number;}
 export type ScreenshotBatchAction = {kind:'star';starred:boolean} | {kind:'link';target:CollectionTarget|null} | {kind:'addTags'|'removeTags';tags:string[]};
 export interface StudioPage<T> {items: T[]; total: number;}

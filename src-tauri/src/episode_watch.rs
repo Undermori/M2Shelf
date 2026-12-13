@@ -1218,8 +1218,8 @@ impl Database {
             write_rows(&tx, &rows, file_id, true, false)?;
         }
         if initial_file != Some(file_id) {
-            sql(tx.execute("INSERT INTO watch_history(node_id,last_watched_at,watch_count) VALUES(?1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),1) ON CONFLICT(node_id) DO UPDATE SET last_watched_at=excluded.last_watched_at,watch_count=watch_history.watch_count+1",[node_id]))?;
-            crate::collection::record_recent(&tx, crate::collection::Target::Node(node_id))?;
+            sql(tx.execute("INSERT INTO watch_history(node_id,last_watched_at,watch_count) VALUES(?1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),1) ON CONFLICT(node_id) DO UPDATE SET last_watched_at=excluded.last_watched_at,watch_count=watch_history.watch_count+1",[owner]))?;
+            crate::collection::record_recent(&tx, crate::collection::Target::Node(owner))?;
         }
         sql(tx.commit())?;
         Ok(Some((file_id, owner)))

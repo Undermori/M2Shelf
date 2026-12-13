@@ -7,10 +7,10 @@ import {workbenchThumbCache} from './workbenchThumbCache';
 import {notifyToast} from './toast';
 import type {ScreenshotImage,ScreenshotSession} from '../types/workbench';
 
-const mocks=vi.hoisted(()=>({images:vi.fn(),update:vi.fn(),read:vi.fn(),refresh:vi.fn(),error:vi.fn()}));
+const mocks=vi.hoisted(()=>({images:vi.fn(),update:vi.fn(),star:vi.fn(),read:vi.fn(),refresh:vi.fn(),error:vi.fn()}));
 vi.mock('./toast',()=>({notifyToast:vi.fn()}));
 vi.mock('./api',()=>({chooseScreenshotDirectories:async()=>[],api:{
- screenshots:mocks.images,updateScreenshot:mocks.update,readScreenshot:mocks.read,refreshScreenshotFolder:mocks.refresh,
+ screenshots:mocks.images,updateScreenshot:mocks.update,setScreenshotStarred:mocks.star,readScreenshot:mocks.read,refreshScreenshotFolder:mocks.refresh,
  screenshotFolders:async()=>[{id:1,alias:'Synthetic frames',path:'X:/Synthetic/Frames',note:'',target:null,imageCount:2}],
  listWorkNotes:async()=>({items:[{target:{kind:'NODE',id:42},nodeId:42,title:'Synthetic work',libraryName:'Synthetic library'}],total:1}),
  nodeDetail:async()=>({node:{id:42,displayName:'Synthetic work'}}),
@@ -18,7 +18,7 @@ vi.mock('./api',()=>({chooseScreenshotDirectories:async()=>[],api:{
 const image=(id:number):ScreenshotImage=>({id,folderId:1,fileName:`Round11 ${id}.png`,relativePath:`${id}.png`,revision:`r${id}`,mime:'image/png',width:1920,height:1080,note:'',tags:[],starred:false,target:null,ownTarget:null});
 const mount=(active=true)=>render(<I18nProvider><ScreenshotStudio busy={false} active={active} onError={mocks.error} onOpenTarget={vi.fn()}/></I18nProvider>);
 const open=async()=>{fireEvent.click(await screen.findByRole('button',{name:'Round11 1.png'}));return screen.getByRole('dialog');};
-beforeEach(()=>{workbenchThumbCache.clear();vi.resetAllMocks();Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'});mocks.images.mockResolvedValue({items:[image(1),image(2)],total:2});mocks.update.mockImplementation(async value=>value);mocks.read.mockResolvedValue(new ArrayBuffer(0));mocks.refresh.mockResolvedValue({id:1,autoMatch:{matchedCount:0}});vi.stubGlobal('IntersectionObserver',undefined);URL.createObjectURL=vi.fn(()=>'blob:round11');URL.revokeObjectURL=vi.fn();});
+beforeEach(()=>{workbenchThumbCache.clear();vi.resetAllMocks();Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'});mocks.images.mockResolvedValue({items:[image(1),image(2)],total:2});mocks.update.mockImplementation(async value=>value);mocks.star.mockImplementation(async (id,rev,starred)=>({...image(id),revision:`${rev}-s`,starred}));mocks.read.mockResolvedValue(new ArrayBuffer(0));mocks.refresh.mockResolvedValue({id:1,autoMatch:{matchedCount:0}});vi.stubGlobal('IntersectionObserver',undefined);URL.createObjectURL=vi.fn(()=>'blob:round11');URL.revokeObjectURL=vi.fn();});
 afterEach(()=>{cleanup();workbenchThumbCache.clear();vi.useRealTimers();vi.unstubAllGlobals();});
 
 describe('Round 11 gallery autosave and ordering',()=>{
@@ -86,7 +86,7 @@ describe('Round 11 gallery autosave and ordering',()=>{
   fireEvent.click(screen.getByRole('combobox',{name:'排序方式'}));fireEvent.click(screen.getByRole('option',{name:'名称'}));
   expect(onSortChange).toHaveBeenLastCalledWith('NAME',true);
   await waitFor(()=>expect(mocks.images).toHaveBeenLastCalledWith(expect.objectContaining({sort:'NAME',descending:true})));
-  let finishStar!:(value:ScreenshotImage)=>void;mocks.update.mockImplementationOnce(()=>new Promise(resolve=>{finishStar=resolve;}));
+  let finishStar!:(value:ScreenshotImage)=>void;mocks.star.mockImplementationOnce(()=>new Promise(resolve=>{finishStar=resolve;}));
   const starButton=await screen.findByRole('button',{name:'星标 · Round11 1.png'});
   expect(starButton.querySelector('svg')).not.toBeNull();
   expect(screen.getByRole('button',{name:'仅看星标'}).querySelector('svg')).not.toBeNull();

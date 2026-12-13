@@ -2811,6 +2811,9 @@ mod tests {
         };
         let node = crate::models::MediaNode {
             card_progress: None,
+            series_cover_node_ids: Vec::new(),
+            series_release_date: None,
+            series_subject_type: None,
             tmdb_binding: None,
             media_kind: crate::models::LibraryMediaKind::Video,
             direct_comic_book_count: 0,

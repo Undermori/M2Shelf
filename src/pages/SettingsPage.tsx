@@ -5,15 +5,22 @@ import {TmdbDiagnostics} from "../components/TmdbDiagnostics";
 import {PlayerSettings} from '../components/PlayerSettings';
 import {Select} from '../components/Select';
 import { useEffect, useId, useRef, useState } from "react";
-import type { AppBootstrap, AppLanguage, AppSettings, AppTheme, CacheStats, LibraryRoot, UpdateDownloadStatus } from "../types/media";
+import type { AppBootstrap, AppLanguage, AppSettings, AppTheme, CacheStats, LibraryRoot, SeriesCoverMode, UpdateDownloadStatus } from "../types/media";
+import type { FreeNotesListing } from "../types/workspace";
 import {PosterCacheProgress} from "../components/PosterCacheProgress";
 import { LibraryScanHealth } from "../components/LibraryScanHealth";
 import { EmptyState } from "../components/EmptyState";
 import { Icon } from "../components/Icon";
 import { LoadingState } from "../components/LoadingState";
-import { api, chooseCoverCacheDirectory, desktopAvailable } from "../lib/api";
+import { api, chooseCoverCacheDirectory, chooseFreeNotesDirectory, desktopAvailable } from "../lib/api";
 import { compactPath, errorMessage, formatBytes, formatDate } from "../lib/format";
-import { useI18n } from "../lib/i18n";
+import { useI18n, type MessageKey } from "../lib/i18n";
+import { ReadingSkinPicker } from "../components/ReadingSkinPicker";
+import { FREE_NOTE_PREFERENCES_EVENT, loadFreeNotePreferences, saveFreeNotePreferences } from "../lib/freeNotePreferences";
+import { isPresetReadingSkinId, PRESET_READING_SKIN_ORDER, READING_SKIN_CHANGE_EVENT, savePdfReaderSkin, type PresetReadingSkinId } from "../lib/readingSkins";
+import { defaultTextReaderSettings } from "../types/textReader";
+import { freeNoteError, workbenchV2Copy } from "../lib/workbenchV2Copy";
+import {flushFreeNotes} from "../lib/freeNoteSessions";
 import {defaultComicReaderSettings,type ComicReaderSettings} from '../types/comic';
 import { useAppSettings } from '../lib/settingsStore';
 import { DEFAULT_VIDEO_EXTENSIONS, hasDefaultVideoExtensions } from '../lib/videoExtensions';
@@ -37,13 +44,17 @@ interface SettingsPageProps {
 }
 
 export function SettingsPage({active=true,onScanAdded, aboutRequest=0, onRootPolicy, roots, bootstrap, onAddRoot, onHiddenNodes, onRemoveRoot, onScanRoot, onIgnoreScanWarnings, updateDownloadStatus, onCheckForUpdate, onError, onSuccess }: SettingsPageProps) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
+  const v2 = workbenchV2Copy[language];
   const { settings, saving, savedSequence, load, change: changeSettings } = useAppSettings();
   const [loading, setLoading] = useState(!settings);
   const [policyBusy,setPolicyBusy]=useState<number|null>(null);
+  const [freeNoteFolders, setFreeNoteFolders] = useState<FreeNotesListing[]>([]);
+  const [freeNotesBusy, setFreeNotesBusy] = useState(false);
   useEffect(()=>{if(!loading&&aboutRequest)document.getElementById("settings-about")?.scrollIntoView({block:"start"});},[aboutRequest,loading]);
   const [cache, setCache] = useState<CacheStats | null>(null);
   const [posterEpoch, setPosterEpoch] = useState(0);
+  const [readingSkin, setReadingSkin] = useState<PresetReadingSkinId>(() => loadFreeNotePreferences().typography.skin);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "fading">("idle");
   const [extensionDraft, setExtensionDraft] = useState("");
   const [extensionError, setExtensionError] = useState<"settings.extensionInvalid" | "settings.extensionDuplicate" | null>(null);
@@ -97,6 +108,18 @@ export function SettingsPage({active=true,onScanAdded, aboutRequest=0, onRootPol
     return () => window.clearTimeout(timer);
   }, [saveState]);
 
+  const refreshFreeNoteFolders = () => {
+    if (!desktopAvailable) return;
+    if (typeof api.listFreeNoteFolders === "function") {
+      void api.listFreeNoteFolders("", "recent").then(rows => { if (mounted.current) setFreeNoteFolders(rows); }).catch(() => undefined);
+    } else if (typeof api.getFreeNotesDirectory === "function") {
+      void api.getFreeNotesDirectory().then(dir => {
+        if (!mounted.current) return;
+        setFreeNoteFolders(dir ? [{rootKey: "legacy", directory: dir, name: dir.split(/[/\\]/).filter(Boolean).pop() ?? dir, subfolders: [], items: [], total: 0, truncated: false}] : []);
+      }).catch(() => undefined);
+    }
+  };
+
   useEffect(() => {
     let active = true;
     if (!desktopAvailable) { setLoading(false); return; }
@@ -104,7 +127,24 @@ export function SettingsPage({active=true,onScanAdded, aboutRequest=0, onRootPol
       if (active) onError(errorMessage(error));
     }).finally(() => active && setLoading(false));
     refreshCacheStats();
-    return () => { active = false; cacheRequest.current += 1; };
+    refreshFreeNoteFolders();
+    if (typeof api.getTextReaderSettings === "function") {
+      void api.getTextReaderSettings().then(saved => {
+        if (active && saved && isPresetReadingSkinId(saved.theme)) setReadingSkin(saved.theme);
+      }).catch(() => undefined);
+    }
+    const syncReadingSkin = () => setReadingSkin(loadFreeNotePreferences().typography.skin);
+    const onFoldersChanged = () => refreshFreeNoteFolders();
+    window.addEventListener("m2shelf-freenotes-dir-changed", onFoldersChanged);
+    window.addEventListener(FREE_NOTE_PREFERENCES_EVENT, syncReadingSkin);
+    window.addEventListener(READING_SKIN_CHANGE_EVENT, syncReadingSkin);
+    return () => {
+      active = false;
+      cacheRequest.current += 1;
+      window.removeEventListener("m2shelf-freenotes-dir-changed", onFoldersChanged);
+      window.removeEventListener(FREE_NOTE_PREFERENCES_EVENT, syncReadingSkin);
+      window.removeEventListener(READING_SKIN_CHANGE_EVENT, syncReadingSkin);
+    };
   // Settings are loaded when this page is mounted; parent notification callbacks do not affect the request.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -150,6 +190,55 @@ export function SettingsPage({active=true,onScanAdded, aboutRequest=0, onRootPol
     try { await api.openCoverCacheDirectory(); }
     catch (error) { onError(errorMessage(error)); }
   };
+  const addFreeNotesDir = async () => {
+    if (freeNotesBusy) return;
+    setFreeNotesBusy(true);
+    try {
+      const path = await chooseFreeNotesDirectory();
+      if (!path) return;
+      if (!await flushFreeNotes()) { onError(v2.draftUnsaved); return; }
+      if (typeof api.addFreeNoteFolder === "function") {
+        await api.addFreeNoteFolder(path);
+      } else {
+        await api.setFreeNotesDirectory(path);
+      }
+      refreshFreeNoteFolders();
+      window.dispatchEvent(new Event("m2shelf-freenotes-dir-changed"));
+      onSuccess(v2.localFolderAdded);
+    } catch (error) {
+      onError(freeNoteError(error, language));
+    } finally {
+      if (mounted.current) setFreeNotesBusy(false);
+    }
+  };
+  const removeFreeNotesDir = async (rootKey: string) => {
+    if (freeNotesBusy) return;
+    setFreeNotesBusy(true);
+    try {
+      if (!await flushFreeNotes()) { onError(v2.draftUnsaved); return; }
+      if (typeof api.removeFreeNoteFolder === "function") {
+        await api.removeFreeNoteFolder(rootKey);
+      } else {
+        await api.setFreeNotesDirectory(null);
+      }
+      refreshFreeNoteFolders();
+      window.dispatchEvent(new Event("m2shelf-freenotes-dir-changed"));
+      onSuccess(v2.localFolderRemoved);
+    } catch (error) {
+      onError(freeNoteError(error, language));
+    } finally {
+      if (mounted.current) setFreeNotesBusy(false);
+    }
+  };
+  const openFreeNotesDir = async (rootKey: string) => {
+    try {
+      if (typeof api.openFreeNoteFolder === "function") {
+        await api.openFreeNoteFolder(rootKey, null);
+      } else {
+        await api.openFreeNotesDirectory();
+      }
+    } catch (error) { onError(freeNoteError(error, language)); }
+  };
   const openAuthorLink = async (url?: string) => {
     if (!url) return;
     try { await api.openExternalUrl(url); }
@@ -159,6 +248,22 @@ export function SettingsPage({active=true,onScanAdded, aboutRequest=0, onRootPol
     try { await api.rebuildIndex(); onSuccess(t("settings.rebuildStarted")); }
     catch (error) { onError(errorMessage(error)); }
   };
+
+  const applyGlobalReadingSkin = (next: PresetReadingSkinId) => {
+    setReadingSkin(next);
+    const currentPrefs = loadFreeNotePreferences();
+    saveFreeNotePreferences({ ...currentPrefs, typography: { ...currentPrefs.typography, skin: next } });
+    savePdfReaderSkin(next === "APP" ? "ORIGINAL" : next);
+    if (desktopAvailable && typeof api.updateTextReaderSettings === "function") {
+      const readCurrent = typeof api.getTextReaderSettings === "function"
+        ? api.getTextReaderSettings().catch(() => defaultTextReaderSettings)
+        : Promise.resolve(defaultTextReaderSettings);
+      void readCurrent.then(current =>
+        api.updateTextReaderSettings({ ...(current ?? defaultTextReaderSettings), theme: next })
+      ).catch(() => undefined);
+    }
+  };
+  const presetSkinOptions = PRESET_READING_SKIN_ORDER.map(id => ({ id, label: t(`text.theme${id}` as MessageKey) }));
 
   if (loading) return <LoadingState label={t("settings.loading")} />;
   return (
@@ -187,7 +292,7 @@ export function SettingsPage({active=true,onScanAdded, aboutRequest=0, onRootPol
         <section className="settings-section">
           <div className="settings-section-heading"><span className="settings-symbol gold"><Icon name="settings" /></span><div><h2>{t("settings.browseScanTitle")}</h2></div></div>
           <div className="settings-section-body">
-          <div className="settings-preference-list"><label className="field-label"><span>{t("settings.defaultView")}</span><Select disabled={!settings} onChange={(event) => changeSettings((current) => ({ ...current, defaultViewMode: event.target.value as "GRID" | "LIST" }))} value={settings?.defaultViewMode ?? "GRID"}><option value="GRID">{t("settings.posterGrid")}</option><option value="LIST">{t("settings.compactList")}</option></Select></label><label className="switch-field settings-switch-row"><span><strong>{t("settings.enableBangumi")}</strong><small>{t("settings.bangumiNetwork")}</small></span><input aria-label={t("settings.enableBangumi")} checked={settings?.bangumiSearchEnabled ?? false} disabled={!settings} onChange={(event) => changeSettings((current) => ({ ...current, bangumiSearchEnabled: event.target.checked }))} type="checkbox" /><i /></label>
+          <div className="settings-preference-list"><label className="field-label"><span>{t("settings.defaultView")}</span><Select disabled={!settings} onChange={(event) => changeSettings((current) => ({ ...current, defaultViewMode: event.target.value as "GRID" | "LIST" }))} value={settings?.defaultViewMode ?? "GRID"}><option value="GRID">{t("settings.posterGrid")}</option><option value="LIST">{t("settings.compactList")}</option></Select></label><label className="field-label"><span>{t("settings.seriesCoverMode")}</span><Select disabled={!settings} onChange={(event) => changeSettings((current) => ({ ...current, seriesCoverMode: event.target.value as SeriesCoverMode }))} value={settings?.seriesCoverMode ?? "COLLAGE"}><option value="COLLAGE">{t("settings.seriesCoverCollage")}</option><option value="FIRST">{t("settings.seriesCoverFirst")}</option></Select><small className="field-hint">{t("settings.seriesCoverModeDescription")}</small></label><label className="switch-field settings-switch-row"><span><strong>{t("settings.enableBangumi")}</strong><small>{t("settings.bangumiNetwork")}</small></span><input aria-label={t("settings.enableBangumi")} checked={settings?.bangumiSearchEnabled ?? false} disabled={!settings} onChange={(event) => changeSettings((current) => ({ ...current, bangumiSearchEnabled: event.target.checked }))} type="checkbox" /><i /></label>
           <TmdbCredentialSettings/>
           <TmdbDiagnostics/>
           <label className="switch-field settings-switch-row"><span><strong>{t("settings.autoScanOnStartup")}</strong><small>{t("settings.autoScanOnStartupDescription")}</small></span><input aria-label={t("settings.autoScanOnStartup")} checked={settings?.autoScanOnStartup ?? true} disabled={!settings} onChange={(event) => changeSettings((current) => ({ ...current, autoScanOnStartup: event.target.checked }))} type="checkbox" /><i /></label>
@@ -219,6 +324,11 @@ export function SettingsPage({active=true,onScanAdded, aboutRequest=0, onRootPol
             <label className="field-label"><span>{t("settings.language")}</span><Select disabled={!settings} onChange={(event) => changeSettings((current) => ({ ...current, language: event.target.value as AppLanguage }))} value={settings?.language ?? "zh-CN"}><option value="zh-CN">{t("settings.languageZh")}</option><option value="en-US">{t("settings.languageEn")}</option><option value="ja-JP">{t("settings.languageJa")}</option><option value="ko-KR">{t("settings.languageKo")}</option></Select></label>
             <label className="field-label"><span>{t("settings.theme")}</span><Select disabled={!settings} onChange={(event) => changeSettings((current) => ({ ...current, theme: event.target.value as AppTheme }))} value={settings?.theme ?? "system"}><option value="system">{t("settings.themeSystem")}</option><option value="light">{t("settings.themeLight")}</option><option value="dark">{t("settings.themeDark")}</option></Select></label>
           </div>
+          <div className="field-label settings-reading-skin-field">
+            <span>{t("text.pdfSkin")}</span>
+            <ReadingSkinPicker showLabels ariaLabel={t("text.pdfSkin")} options={presetSkinOptions} value={readingSkin} onChange={applyGlobalReadingSkin} />
+            <small className="field-hint">{v2.readingSkinGlobalHint}</small>
+          </div>
           </div>
         </section>
 
@@ -226,6 +336,39 @@ export function SettingsPage({active=true,onScanAdded, aboutRequest=0, onRootPol
           <div className="settings-section-heading"><span className="settings-symbol green"><Icon name="database" /></span><div><h2>{t("settings.cacheTitle")}</h2></div></div>
           <div className="settings-section-body">
           <label className="field-label cache-directory-field"><span>{t("settings.cacheDirectory")}</span><div className="path-input"><input disabled={!settings} readOnly title={settings?.coverCacheDirectory} value={settings?.coverCacheDirectory ?? ""} /><button disabled={!desktopAvailable || !settings} onClick={() => void chooseCacheDirectory()} type="button">{t("settings.change")}</button><button disabled={!desktopAvailable} onClick={() => void openCache()} type="button">{t("common.open")}</button></div></label>
+          <div className="field-label cache-directory-field">
+            <div className="wb-settings-note-folders-head">
+              <span>{v2.freeNotesTitle}</span>
+              <button className="button secondary" disabled={!desktopAvailable || freeNotesBusy} onClick={() => void addFreeNotesDir()} type="button"><Icon name="plus" />{v2.addLocalFolder}</button>
+            </div>
+            {freeNoteFolders.length === 0 ? (
+              <p className="field-hint">{v2.freeNotesNotConfigured}</p>
+            ) : (
+              <div className="settings-root-list wb-settings-note-folder-list">
+                {freeNoteFolders.map(folder => {
+                  const dir = folder.directory ?? "";
+                  const label = folder.name || dir.split(/[/\\]/).filter(Boolean).pop() || dir;
+                  return (
+                    <article className="settings-root" key={folder.rootKey}>
+                      <span><Icon name={folder.unavailable ? "warning" : "folder-open"} /></span>
+                      <div>
+                        <div className="settings-root-title-row">
+                          <strong>{label}</strong>
+                          <p title={dir}>{compactPath(dir, 74)}</p>
+                        </div>
+                        {folder.unavailable && <small className="field-hint">{v2.localFolderUnavailable}</small>}
+                      </div>
+                      <div className="settings-root-actions">
+                        <button disabled={!desktopAvailable || freeNotesBusy || folder.unavailable} aria-label={`${v2.openFolderInExplorer}: ${label}`} title={v2.openFolderInExplorer} onClick={() => void openFreeNotesDir(folder.rootKey)} type="button"><Icon name="folder-open" /></button>
+                        <button className="danger-icon" disabled={!desktopAvailable || freeNotesBusy} aria-label={`${v2.removeLocalFolder}: ${label}`} title={v2.removeLocalFolder} onClick={() => void removeFreeNotesDir(folder.rootKey)} type="button"><Icon name="trash" /></button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+            <small className="field-hint">{v2.freeNotesSettingHint}</small>
+          </div>
           <PosterCacheProgress active={active} key={posterEpoch} cacheDirectory={settings?.coverCacheDirectory} onCompleted={()=>refreshCacheStats()} />
           <div className="maintenance-grid"><article><Icon name="image" /><div><strong>{t("settings.coverCache")}</strong><p>{cache ? t("settings.cacheFileSummary", { count: cache.fileCount, size: formatBytes(cache.totalBytes) }) : t("common.unknown")}</p></div><span className="maintenance-actions"><button disabled={!desktopAvailable} onClick={() => void clearCache()} type="button">{t("common.clean")}</button></span></article><article><Icon name="refresh" /><div><strong>{t("settings.rebuildIndex")}</strong><p>{t("settings.rebuildDescription")}</p></div><button disabled={!desktopAvailable || roots.length === 0} onClick={() => void rebuild()} type="button">{t("common.rebuild")}</button></article></div>
           <CollectionBackupSettings/>

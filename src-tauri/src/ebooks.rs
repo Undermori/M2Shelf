@@ -5,9 +5,168 @@ use crate::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, fs::File, io::Read, path::Path};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{Read, Seek},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::UNIX_EPOCH,
+};
 
 const XML_LIMIT: u64 = 4 * 1024 * 1024;
+pub const MAX_ILLUSTRATION_BYTES: u64 = comics::MAX_PAGE_BYTES;
+const CHAPTER_CACHE_CAPACITY: usize = 8;
+const ARCHIVE_POOL_CAPACITY: usize = 4;
+const ARCHIVE_POOL_MIN_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq)]
+struct ArchiveIdentity {
+    #[cfg(windows)]
+    volume: u32,
+    #[cfg(windows)]
+    file_index: u64,
+    size: u64,
+    modified_nanos: Option<u128>,
+}
+
+static ARCHIVE_POOL: Mutex<Vec<(ArchiveIdentity, zip::ZipArchive<File>)>> = Mutex::new(Vec::new());
+
+fn archive_identity(file: &File) -> AppResult<ArchiveIdentity> {
+    let meta = file.metadata().map_err(|_| "COMIC_READ_FAILED")?;
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok != 0 {
+            let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            return Ok(ArchiveIdentity {
+                volume: info.dwVolumeSerialNumber,
+                file_index,
+                size: meta.len(),
+                modified_nanos,
+            });
+        }
+        Err("COMIC_READ_FAILED".into())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(ArchiveIdentity {
+            size: meta.len(),
+            modified_nanos,
+        })
+    }
+}
+
+fn with_pooled_archive<T>(
+    file: File,
+    f: impl FnOnce(&mut zip::ZipArchive<File>) -> AppResult<T>,
+) -> AppResult<T> {
+    let identity = archive_identity(&file).ok();
+    let use_pool = identity
+        .as_ref()
+        .is_some_and(|id| id.size >= ARCHIVE_POOL_MIN_BYTES);
+    let pooled = if use_pool {
+        identity.as_ref().and_then(|id| {
+            let mut guard = ARCHIVE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .position(|(k, _)| k == id)
+                .map(|pos| guard.remove(pos).1)
+        })
+    } else {
+        None
+    };
+    let mut zip = match pooled {
+        Some(existing) => existing,
+        None => comics::open_archive(file)?,
+    };
+    let result = f(&mut zip);
+    let should_return = use_pool
+        && match &result {
+            Ok(_) => true,
+            Err(code) => !matches!(
+                code.as_str(),
+                "COMIC_ARCHIVE_DAMAGED" | "COMIC_ARCHIVE_ENCRYPTED" | "COMIC_DOCUMENT_INVALID"
+            ),
+        };
+    if should_return {
+        if let Some(id) = identity {
+            let mut guard = ARCHIVE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.iter().any(|(k, _)| k == &id) {
+                while guard.len() >= ARCHIVE_POOL_CAPACITY {
+                    guard.remove(0);
+                }
+                guard.push((id, zip));
+            }
+        }
+    }
+    result
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ChapterCacheKey {
+    archive_size: u64,
+    archive_modified_nanos: Option<u128>,
+    locator: String,
+    chapter_size: u64,
+    chapter_crc: Option<u32>,
+}
+
+static CHAPTER_CACHE: Mutex<Vec<(ChapterCacheKey, Arc<Vec<EpubBlock>>)>> = Mutex::new(Vec::new());
+
+fn chapter_cache_key(
+    file: &File,
+    locator: &str,
+    chapter_size: u64,
+    chapter_crc: Option<u32>,
+) -> AppResult<ChapterCacheKey> {
+    let meta = file.metadata().map_err(|_| "COMIC_READ_FAILED")?;
+    let archive_modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    Ok(ChapterCacheKey {
+        archive_size: meta.len(),
+        archive_modified_nanos,
+        locator: locator.to_string(),
+        chapter_size,
+        chapter_crc,
+    })
+}
+
+fn cache_get_chapter(key: &ChapterCacheKey) -> Option<Arc<Vec<EpubBlock>>> {
+    let mut guard = CHAPTER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|(k, _)| k == key) {
+        let entry = guard.remove(pos);
+        let blocks = Arc::clone(&entry.1);
+        guard.push(entry);
+        Some(blocks)
+    } else {
+        None
+    }
+}
+
+fn cache_put_chapter(key: ChapterCacheKey, blocks: Arc<Vec<EpubBlock>>) {
+    let mut guard = CHAPTER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+        guard.remove(pos);
+    }
+    while guard.len() >= CHAPTER_CACHE_CAPACITY {
+        guard.remove(0);
+    }
+    guard.push((key, blocks));
+}
 fn resource_hash(locator: &str) -> u64 {
     u64::from_le_bytes(Sha256::digest(locator.as_bytes())[..8].try_into().unwrap())
 }
@@ -40,18 +199,27 @@ pub(crate) fn index_file(file: File, format: &str) -> AppResult<Vec<IndexedPage>
         if size > MAX_PDF_BYTES {
             return Err("COMIC_PAGE_LIMIT".into());
         }
-        let mut bytes = Vec::with_capacity(size as usize);
-        file.take(MAX_PDF_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "COMIC_READ_FAILED")?;
-        if bytes.len() as u64 > MAX_PDF_BYTES {
-            return Err("COMIC_PAGE_LIMIT".into());
-        }
-        let doc = lopdf::Document::load_mem(&bytes).map_err(|_| "COMIC_DOCUMENT_INVALID")?;
-        if doc.is_encrypted() {
-            return Err("COMIC_ARCHIVE_ENCRYPTED".into());
-        }
-        let count = doc.get_pages().len();
+        let mut seek_file = file;
+        let count = if let Some(fast) = crate::pdf_fast::fast_page_count(&mut seek_file, size) {
+            fast?
+        } else {
+            seek_file
+                .seek(std::io::SeekFrom::Start(0))
+                .map_err(|_| "COMIC_READ_FAILED")?;
+            let mut bytes = Vec::with_capacity(size as usize);
+            seek_file
+                .take(MAX_PDF_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "COMIC_READ_FAILED")?;
+            if bytes.len() as u64 > MAX_PDF_BYTES {
+                return Err("COMIC_PAGE_LIMIT".into());
+            }
+            let doc = lopdf::Document::load_mem(&bytes).map_err(|_| "COMIC_DOCUMENT_INVALID")?;
+            if doc.is_encrypted() {
+                return Err("COMIC_ARCHIVE_ENCRYPTED".into());
+            }
+            doc.get_pages().len()
+        };
         if count == 0 || count > comics::MAX_PAGES {
             return Err("COMIC_PAGE_LIMIT".into());
         }
@@ -100,10 +268,15 @@ pub(crate) fn index_file(file: File, format: &str) -> AppResult<Vec<IndexedPage>
                         .ok_or("COMIC_DOCUMENT_INVALID")?,
                 )
                 .ok_or("COMIC_DOCUMENT_INVALID")?;
-            if !matches!(*mime, "application/xhtml+xml" | "text/html") {
+            let name = resolve(opf, href)?;
+            let is_doc = matches!(
+                *mime,
+                "application/xhtml+xml" | "text/html" | "image/svg+xml"
+            );
+            let is_direct_image = mime.starts_with("image/") && comics::is_image(Path::new(&name));
+            if !is_doc && !is_direct_image {
                 continue;
             }
-            let name = resolve(opf, href)?;
             let entry = zip.by_name(&name).map_err(|_| "COMIC_DOCUMENT_INVALID")?;
             if entry.encrypted() {
                 return Err("COMIC_ARCHIVE_ENCRYPTED".into());
@@ -336,6 +509,22 @@ fn normalize_xhtml(text: &str) -> AppResult<String> {
         ("rdquo", "”"),
         ("copy", "©"),
         ("reg", "®"),
+        ("middot", "·"),
+        ("bull", "•"),
+        ("times", "×"),
+        ("divide", "÷"),
+        ("deg", "°"),
+        ("plusmn", "±"),
+        ("trade", "™"),
+        ("euro", "€"),
+        ("pound", "£"),
+        ("yen", "¥"),
+        ("cent", "¢"),
+        ("sect", "§"),
+        ("para", "¶"),
+        ("laquo", "«"),
+        ("raquo", "»"),
+        ("apos", "'"),
     ] {
         value = value.replace(&format!("&{entity};"), character);
     }
@@ -363,7 +552,10 @@ fn decode_component(href: &str) -> AppResult<String> {
 }
 
 fn resolve(base: &str, href: &str) -> AppResult<String> {
-    let href = decode_component(href.split('#').next().unwrap_or_default())?;
+    let trimmed = href.trim();
+    let without_fragment = trimmed.split('#').next().unwrap_or_default();
+    let without_query = without_fragment.split('?').next().unwrap_or_default();
+    let href = decode_component(without_query)?;
     if href.contains([':', '\\', '\0']) || href.starts_with('/') {
         return Err("COMIC_ARCHIVE_PATH".into());
     }
@@ -395,8 +587,16 @@ pub(crate) fn cover(file: File, format: &str) -> AppResult<Option<Vec<u8>>> {
         if size > MAX_PDF_BYTES {
             return Err("COMIC_PAGE_LIMIT".into());
         }
+        let mut seek_file = file;
+        if let Some(fast) = crate::pdf_fast::fast_cover(&mut seek_file, size) {
+            return fast;
+        }
+        seek_file
+            .seek(std::io::SeekFrom::Start(0))
+            .map_err(|_| "COMIC_READ_FAILED")?;
         let mut bytes = Vec::new();
-        file.take(MAX_PDF_BYTES + 1)
+        seek_file
+            .take(MAX_PDF_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| "COMIC_READ_FAILED")?;
         if bytes.len() as u64 > MAX_PDF_BYTES {
@@ -406,32 +606,44 @@ pub(crate) fn cover(file: File, format: &str) -> AppResult<Option<Vec<u8>>> {
         if doc.is_encrypted() {
             return Ok(None);
         }
-        let Some((_, page)) = doc.get_pages().into_iter().next() else {
-            return Ok(None);
-        };
-        let mut selected: Option<(u64, Vec<u8>)> = None;
-        for image in doc
-            .get_page_images(page)
-            .unwrap_or_default()
-            .into_iter()
-            .take(32)
-        {
-            // A directly embedded JPEG from the first page avoids unbounded PDF rasterization.
-            if image
-                .filters
-                .as_ref()
-                .is_some_and(|filters| filters.len() == 1 && filters[0] == "DCTDecode")
-                && image.content.len() <= 8 * 1024 * 1024
+        let mut fallback_banner: Option<(u64, Vec<u8>)> = None;
+        for (_, page) in doc.get_pages().into_iter().take(4) {
+            let mut best_normal: Option<(u64, Vec<u8>)> = None;
+            let mut best_banner: Option<(u64, Vec<u8>)> = None;
+            for image in doc
+                .get_page_images(page)
+                .unwrap_or_default()
+                .into_iter()
+                .take(32)
             {
-                if let Ok((w, h)) = crate::comic_reader::image_dimensions(image.content) {
-                    let pixels = u64::from(w) * u64::from(h);
-                    if selected.as_ref().is_none_or(|old| pixels > old.0) {
-                        selected = Some((pixels, image.content.to_vec()));
+                // A directly embedded JPEG avoids unbounded PDF rasterization.
+                if image
+                    .filters
+                    .as_ref()
+                    .is_some_and(|filters| filters.len() == 1 && filters[0] == "DCTDecode")
+                    && image.content.len() <= 8 * 1024 * 1024
+                {
+                    if let Ok((w, h)) = crate::comic_reader::image_dimensions(image.content) {
+                        let pixels = u64::from(w) * u64::from(h);
+                        if h < 96 && w >= h.saturating_mul(4) {
+                            if best_banner.as_ref().is_none_or(|old| pixels > old.0) {
+                                best_banner = Some((pixels, image.content.to_vec()));
+                            }
+                        } else if best_normal.as_ref().is_none_or(|old| pixels > old.0) {
+                            best_normal = Some((pixels, image.content.to_vec()));
+                        }
                     }
                 }
             }
+            if let Some((_, selected)) = best_normal {
+                return Ok(crate::pdf_fast::normalize_pdf_cover_bytes(selected));
+            }
+            if fallback_banner.is_none() {
+                fallback_banner = best_banner;
+            }
         }
-        return Ok(selected.map(|entry| entry.1));
+        return Ok(fallback_banner
+            .and_then(|(_, selected)| crate::pdf_fast::normalize_pdf_cover_bytes(selected)));
     }
     if format != "EPUB" {
         return Ok(None);
@@ -519,7 +731,7 @@ pub(crate) fn cover(file: File, format: &str) -> AppResult<Option<Vec<u8>>> {
     }
     Ok(None)
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum EpubBlock {
     Anchor {
@@ -537,6 +749,10 @@ pub enum EpubBlock {
         locator: String,
         size: u64,
         crc32: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
     },
 }
 #[derive(Clone, Default, Serialize)]
@@ -547,20 +763,114 @@ pub struct EpubRun {
     pub(crate) superscript: bool,
     pub(crate) subscript: bool,
 }
-pub fn chapter(
-    file: File,
-    locator: &str,
-    size: u64,
-    crc: Option<u32>,
-) -> AppResult<Vec<EpubBlock>> {
-    let mut zip = comics::open_archive(file)?;
-    {
-        let entry = zip.by_name(locator).map_err(|_| "COMIC_PAGE_CHANGED")?;
-        if entry.size() != size || crc != Some(entry.crc32()) {
-            return Err("COMIC_PAGE_CHANGED".into());
+
+fn sniff_entry_dimensions<R: Read>(entry: &mut R) -> Option<(u32, u32)> {
+    let mut header = Vec::with_capacity(512);
+    if entry.take(512).read_to_end(&mut header).is_err() {
+        return None;
+    }
+    if let Some(size) = crate::comic_reader::sniff_image_dimensions(&header) {
+        return Some(size);
+    }
+    if header.starts_with(&[0xff, 0xd8, 0xff]) {
+        let mut extra = Vec::new();
+        if entry.take(64 * 1024).read_to_end(&mut extra).is_ok() && !extra.is_empty() {
+            header.extend_from_slice(&extra);
+            return crate::comic_reader::sniff_image_dimensions(&header);
         }
     }
-    let text = read_text(&mut zip, locator).map_err(|e| {
+    None
+}
+
+fn parse_positive_dimension(raw: Option<&str>) -> Option<u32> {
+    let value = raw?.trim().trim_end_matches("px");
+    let parsed = value.parse::<u32>().ok()?;
+    (1..=crate::comic_reader::MAX_READER_IMAGE_DIMENSION)
+        .contains(&parsed)
+        .then_some(parsed)
+}
+
+fn markup_image_dimensions(node: roxmltree::Node<'_, '_>) -> Option<(u32, u32)> {
+    if let (Some(w), Some(h)) = (
+        parse_positive_dimension(node.attribute("width")),
+        parse_positive_dimension(node.attribute("height")),
+    ) {
+        return Some((w, h));
+    }
+    let svg = node
+        .ancestors()
+        .find(|ancestor| ancestor.tag_name().name().eq_ignore_ascii_case("svg"))?;
+    let view_box = svg
+        .attribute("viewBox")
+        .or_else(|| svg.attribute("viewbox"))?;
+    let numbers = view_box
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if numbers.len() == 4 {
+        let w = numbers[2].parse::<f64>().ok()?;
+        let h = numbers[3].parse::<f64>().ok()?;
+        if w >= 1.0 && h >= 1.0 && w <= 65_535.0 && h <= 65_535.0 {
+            return Some((w.round() as u32, h.round() as u32));
+        }
+    }
+    None
+}
+
+fn resolve_zip_entry_name(zip: &mut zip::ZipArchive<File>, name: &str) -> Option<String> {
+    if zip.by_name(name).is_ok() {
+        return Some(name.to_string());
+    }
+    zip.file_names()
+        .find(|candidate| candidate.eq_ignore_ascii_case(name))
+        .map(str::to_string)
+}
+
+fn flush_paragraph_and_anchors(
+    blocks: &mut Vec<EpubBlock>,
+    paragraph: &mut String,
+    runs: &mut Vec<EpubRun>,
+    tag: &str,
+    pending_anchors: &mut Vec<String>,
+) {
+    flush_text(blocks, paragraph, runs, tag);
+    for anchor in pending_anchors.drain(..) {
+        blocks.push(EpubBlock::Anchor { id: anchor });
+    }
+}
+
+fn chapter_from_archive(
+    zip: &mut zip::ZipArchive<File>,
+    key: &ChapterCacheKey,
+) -> AppResult<Arc<Vec<EpubBlock>>> {
+    if let Some(cached) = cache_get_chapter(key) {
+        return Ok(cached);
+    }
+    let locator = key.locator.as_str();
+    let (entry_size, entry_crc, entry_encrypted) = {
+        let entry = zip.by_name(locator).map_err(|_| "COMIC_PAGE_CHANGED")?;
+        (entry.size(), entry.crc32(), entry.encrypted())
+    };
+    if entry_size != key.chapter_size || key.chapter_crc != Some(entry_crc) {
+        return Err("COMIC_PAGE_CHANGED".into());
+    }
+    if entry_encrypted {
+        return Err("COMIC_ARCHIVE_ENCRYPTED".into());
+    }
+    if comics::is_image(Path::new(locator)) {
+        let mut entry = zip.by_name(locator).map_err(|_| "COMIC_PAGE_CHANGED")?;
+        let dims = sniff_entry_dimensions(&mut entry);
+        let blocks = Arc::new(vec![EpubBlock::ImageReference {
+            locator: locator.to_string(),
+            size: entry_size,
+            crc32: entry_crc,
+            width: dims.map(|d| d.0),
+            height: dims.map(|d| d.1),
+        }]);
+        cache_put_chapter(key.clone(), Arc::clone(&blocks));
+        return Ok(blocks);
+    }
+    let text = read_text(zip, locator).map_err(|e| {
         if e == "COMIC_PAGE_LIMIT" {
             "EPUB_CHAPTER_LIMIT".into()
         } else {
@@ -581,28 +891,54 @@ pub fn chapter(
     let mut blocks = Vec::new();
     let mut paragraph = String::new();
     let mut runs = Vec::new();
+    let mut pending_anchors: Vec<String> = Vec::new();
     let mut tag = "p".to_string();
     let mut traversal = vec![(doc.root(), false)];
     while let Some((n, closing)) = traversal.pop() {
         if closing {
             if is_block(n.tag_name().name()) {
-                flush_text(&mut blocks, &mut paragraph, &mut runs, &tag);
+                flush_paragraph_and_anchors(
+                    &mut blocks,
+                    &mut paragraph,
+                    &mut runs,
+                    &tag,
+                    &mut pending_anchors,
+                );
                 tag = "p".into();
             }
             continue;
         }
         if n.ancestors().any(|a| {
+            let name = a.tag_name().name();
             matches!(
-                a.tag_name().name(),
-                "script" | "style" | "head" | "iframe" | "object" | "audio" | "video" | "noscript"
-            )
+                name,
+                "script"
+                    | "style"
+                    | "head"
+                    | "iframe"
+                    | "object"
+                    | "audio"
+                    | "video"
+                    | "noscript"
+                    | "desc"
+                    | "defs"
+                    | "metadata"
+            ) || (matches!(name, "title" | "text" | "tspan")
+                && a.ancestors()
+                    .any(|parent| parent.tag_name().name().eq_ignore_ascii_case("svg")))
         }) {
             continue;
         }
         traversal.push((n, true));
         traversal.extend(n.children().rev().map(|child| (child, false)));
         if n.is_element() && is_block(n.tag_name().name()) {
-            flush_text(&mut blocks, &mut paragraph, &mut runs, &tag);
+            flush_paragraph_and_anchors(
+                &mut blocks,
+                &mut paragraph,
+                &mut runs,
+                &tag,
+                &mut pending_anchors,
+            );
             tag = if n.has_tag_name("div") {
                 "p"
             } else {
@@ -614,12 +950,22 @@ pub fn chapter(
             .attribute("id")
             .filter(|s| !s.is_empty() && s.len() <= 512)
         {
-            flush_text(&mut blocks, &mut paragraph, &mut runs, &tag);
-            blocks.push(EpubBlock::Anchor { id: id.to_string() });
+            if is_block(n.tag_name().name()) || paragraph.trim().is_empty() {
+                flush_paragraph_and_anchors(
+                    &mut blocks,
+                    &mut paragraph,
+                    &mut runs,
+                    &tag,
+                    &mut pending_anchors,
+                );
+                blocks.push(EpubBlock::Anchor { id: id.to_string() });
+            } else {
+                pending_anchors.push(id.to_string());
+            }
         }
         if n.is_text() {
             let raw = n.text().unwrap_or_default();
-            let text = if tag == "pre" {
+            let mut text = if tag == "pre" {
                 raw.to_string()
             } else {
                 // Collapse source formatting whitespace while retaining inline word boundaries.
@@ -638,7 +984,13 @@ pub fn chapter(
                 }
                 text
             };
+            if tag != "pre" && paragraph.ends_with(' ') && text.starts_with(' ') {
+                text.remove(0);
+            }
             if paragraph.is_empty() && text.trim().is_empty() {
+                continue;
+            }
+            if text.is_empty() {
                 continue;
             }
             paragraph.push_str(&text);
@@ -661,8 +1013,17 @@ pub fn chapter(
                 ..Default::default()
             });
         }
-        if n.is_element() && matches!(n.tag_name().name(), "img" | "image") {
-            flush_text(&mut blocks, &mut paragraph, &mut runs, &tag);
+        if n.is_element()
+            && (n.tag_name().name().eq_ignore_ascii_case("img")
+                || n.tag_name().name().eq_ignore_ascii_case("image"))
+        {
+            flush_paragraph_and_anchors(
+                &mut blocks,
+                &mut paragraph,
+                &mut runs,
+                &tag,
+                &mut pending_anchors,
+            );
             let Some(href) = n
                 .attribute("src")
                 .or_else(|| n.attribute("href"))
@@ -670,6 +1031,7 @@ pub fn chapter(
             else {
                 continue;
             };
+            let href = href.trim();
             // Ignore external illustrations rather than loading or executing them.
             if href.contains(':') || href.starts_with('/') {
                 continue;
@@ -678,21 +1040,53 @@ pub fn chapter(
             if !comics::is_image(Path::new(&name)) {
                 continue;
             }
-            let entry = zip.by_name(&name).map_err(|_| "COMIC_DOCUMENT_INVALID")?;
+            let Some(actual_name) = resolve_zip_entry_name(zip, &name) else {
+                continue;
+            };
+            let Ok(mut entry) = zip.by_name(&actual_name) else {
+                continue;
+            };
             if entry.encrypted() {
                 return Err("COMIC_ARCHIVE_ENCRYPTED".into());
             }
+            let entry_size = entry.size();
+            let entry_crc = entry.crc32();
+            let dims = sniff_entry_dimensions(&mut entry).or_else(|| markup_image_dimensions(n));
             // No raster decoding or base64 images in the chapter IPC. Each illustration is
             // independently read on demand through the same opened-handle/Root boundary.
             blocks.push(EpubBlock::ImageReference {
-                locator: name,
-                size: entry.size(),
-                crc32: entry.crc32(),
+                locator: actual_name,
+                size: entry_size,
+                crc32: entry_crc,
+                width: dims.map(|d| d.0),
+                height: dims.map(|d| d.1),
             });
         }
     }
-    flush_text(&mut blocks, &mut paragraph, &mut runs, &tag);
+    flush_paragraph_and_anchors(
+        &mut blocks,
+        &mut paragraph,
+        &mut runs,
+        &tag,
+        &mut pending_anchors,
+    );
+    let blocks = Arc::new(blocks);
+    cache_put_chapter(key.clone(), Arc::clone(&blocks));
     Ok(blocks)
+}
+
+pub fn chapter(
+    file: File,
+    locator: &str,
+    size: u64,
+    crc: Option<u32>,
+) -> AppResult<Vec<EpubBlock>> {
+    let key = chapter_cache_key(&file, locator, size, crc)?;
+    if let Some(cached) = cache_get_chapter(&key) {
+        return Ok((*cached).clone());
+    }
+    let blocks = with_pooled_archive(file, |zip| chapter_from_archive(zip, &key))?;
+    Ok((*blocks).clone())
 }
 /// Read one explicitly referenced illustration; callers validate source identity and revision.
 pub fn illustration(
@@ -702,51 +1096,71 @@ pub fn illustration(
     chapter_crc: Option<u32>,
     block_index: usize,
 ) -> AppResult<Vec<u8>> {
-    let blocks = chapter(
-        file.try_clone().map_err(|_| "COMIC_READ_FAILED")?,
-        chapter_locator,
-        chapter_size,
-        chapter_crc,
-    )?;
-    let Some(EpubBlock::ImageReference {
-        locator,
-        size,
-        crc32,
-    }) = blocks.get(block_index)
-    else {
-        return Err("COMIC_ARCHIVE_PATH".into());
-    };
-    if *size > 8 * 1024 * 1024 {
-        eprintln!(
-            "EPUB limit=illustration_bytes max={} actual={} resource_hash={:08x}",
-            8 * 1024 * 1024,
+    let key = chapter_cache_key(&file, chapter_locator, chapter_size, chapter_crc)?;
+    let cached = cache_get_chapter(&key);
+    with_pooled_archive(file, |zip| {
+        let blocks = match cached {
+            Some(hit) => hit,
+            None => chapter_from_archive(zip, &key)?,
+        };
+        let Some(EpubBlock::ImageReference {
+            locator,
             size,
-            resource_hash(locator)
-        );
-        return Err("EPUB_IMAGE_LIMIT".into());
-    }
-    let mut zip = comics::open_archive(file)?;
-    let mut entry = zip.by_name(locator).map_err(|_| "COMIC_PAGE_CHANGED")?;
-    if entry.encrypted() || entry.size() != *size || entry.crc32() != *crc32 {
-        return Err("COMIC_PAGE_CHANGED".into());
-    }
-    let mut bytes = Vec::with_capacity(*size as usize);
-    entry
-        .by_ref()
-        .take(8 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "COMIC_PAGE_CHANGED")?;
-    if bytes.len() as u64 != *size {
-        return Err("COMIC_PAGE_CHANGED".into());
-    }
-    crate::comic_reader::validate_image(&bytes)?;
-    Ok(bytes)
+            crc32,
+            ..
+        }) = blocks.get(block_index)
+        else {
+            return Err("COMIC_ARCHIVE_PATH".into());
+        };
+        if *size > MAX_ILLUSTRATION_BYTES {
+            eprintln!(
+                "EPUB limit=illustration_bytes max={} actual={} resource_hash={:08x}",
+                MAX_ILLUSTRATION_BYTES,
+                size,
+                resource_hash(locator)
+            );
+            return Err("EPUB_IMAGE_LIMIT".into());
+        }
+        let mut entry = zip.by_name(locator).map_err(|_| "COMIC_PAGE_CHANGED")?;
+        if entry.encrypted() || entry.size() != *size || entry.crc32() != *crc32 {
+            return Err("COMIC_PAGE_CHANGED".into());
+        }
+        let mut bytes = Vec::with_capacity(*size as usize);
+        entry
+            .by_ref()
+            .take(MAX_ILLUSTRATION_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "COMIC_PAGE_CHANGED")?;
+        if bytes.len() as u64 != *size {
+            return Err("COMIC_PAGE_CHANGED".into());
+        }
+        crate::comic_reader::validate_image(&bytes)?;
+        Ok(bytes)
+    })
 }
 
 pub(crate) fn is_block(tag: &str) -> bool {
     matches!(
         tag,
-        "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "blockquote" | "pre"
+        "p" | "div"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "li"
+            | "blockquote"
+            | "pre"
+            | "section"
+            | "article"
+            | "aside"
+            | "header"
+            | "footer"
+            | "figcaption"
+            | "dt"
+            | "dd"
+            | "tr"
     )
 }
 pub(crate) fn flush_text(
@@ -968,7 +1382,7 @@ mod tests {
     fn oversize_illustration_does_not_block_text_or_other_chapters() {
         let (_temp, path) = illustrated_fixture(
             "<html><body><p>Readable</p><img src='image.png'/></body></html>",
-            8 * 1024 * 1024 + 1,
+            MAX_ILLUSTRATION_BYTES as usize + 1,
         );
         let pages = index(&path).unwrap();
         let blocks = chapter(
@@ -1118,5 +1532,192 @@ mod tests {
         let (_temp, path) =
             illustrated_fixture("<html><body><p>No table of contents</p></body></html>", 0);
         assert!(navigation(File::open(path).unwrap()).unwrap().is_empty());
+    }
+
+    fn png_with_dimensions(width: u32, height: u32) -> Vec<u8> {
+        let mut png = STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH3sAAAAASUVORK5CYII=")
+            .unwrap();
+        png[16..20].copy_from_slice(&width.to_be_bytes());
+        png[20..24].copy_from_slice(&height.to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn webtoon_epub_sniffs_dimensions_supports_svg_and_loads_45_trailing_images() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lanxizhen-webtoon.epub");
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("META-INF/container.xml", opts).unwrap();
+        zip.write_all(b"<container><rootfiles><rootfile full-path='OEBPS/content.opf'/></rootfiles></container>").unwrap();
+        zip.start_file("OEBPS/content.opf", opts).unwrap();
+        zip.write_all(b"<package><manifest><item id='ch1' href='Text/ch1.xhtml' media-type='application/xhtml+xml'/><item id='svgp' href='Text/cover.svg' media-type='image/svg+xml'/></manifest><spine><itemref idref='ch1'/><itemref idref='svgp'/></spine></package>").unwrap();
+
+        let mut xhtml = String::from("<html><body>");
+        for i in 0..45 {
+            xhtml.push_str(&format!("<p><IMG src='../Images/p_{i:02}.png?v=1'/></p>"));
+        }
+        xhtml.push_str("<img src='../Images/missing_optional.png'/></body></html>");
+        zip.start_file("OEBPS/Text/ch1.xhtml", opts).unwrap();
+        zip.write_all(xhtml.as_bytes()).unwrap();
+
+        zip.start_file("OEBPS/Text/cover.svg", opts).unwrap();
+        zip.write_all(b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 1200'><image href='../Images/p_00.png'/></svg>").unwrap();
+
+        let tall_png = png_with_dimensions(800, 22_000);
+        for i in 0..45 {
+            zip.start_file(format!("OEBPS/Images/p_{i:02}.png"), opts)
+                .unwrap();
+            zip.write_all(&tall_png).unwrap();
+        }
+        zip.finish().unwrap();
+
+        let pages = index(&path).unwrap();
+        assert_eq!(pages.len(), 2);
+        let blocks = chapter(
+            File::open(&path).unwrap(),
+            &pages[0].locator,
+            pages[0].size,
+            pages[0].crc,
+        )
+        .unwrap();
+        assert_eq!(blocks.len(), 45);
+        if let EpubBlock::ImageReference { width, height, .. } = &blocks[44] {
+            assert_eq!((*width, *height), (Some(800), Some(22_000)));
+        } else {
+            panic!("expected ImageReference for trailing webtoon frame");
+        }
+        for index_to_read in [0, 15, 30, 44] {
+            let img_bytes = illustration(
+                File::open(&path).unwrap(),
+                &pages[0].locator,
+                pages[0].size,
+                pages[0].crc,
+                index_to_read,
+            )
+            .unwrap();
+            assert!(img_bytes.starts_with(b"\x89PNG"));
+        }
+        let svg_blocks = chapter(
+            File::open(&path).unwrap(),
+            &pages[1].locator,
+            pages[1].size,
+            pages[1].crc,
+        )
+        .unwrap();
+        assert_eq!(svg_blocks.len(), 1);
+    }
+
+    #[test]
+    fn large_archive_pool_reuses_handle_and_invalidates_on_file_modification() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.epub");
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let write_book = |chapter_body: &str, filler: u8| {
+            let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+            for (name, text) in [
+                ("META-INF/container.xml", "<container><rootfiles><rootfile full-path='book.opf'/></rootfiles></container>"),
+                ("book.opf", "<package><manifest><item id='c1' href='c1.xhtml' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='c1'/></spine></package>"),
+                ("c1.xhtml", chapter_body),
+            ] {
+                zip.start_file(name, stored).unwrap();
+                zip.write_all(text.as_bytes()).unwrap();
+            }
+            zip.start_file("blob.bin", stored).unwrap();
+            zip.write_all(&vec![filler; (ARCHIVE_POOL_MIN_BYTES as usize) + 4096])
+                .unwrap();
+            zip.finish().unwrap();
+        };
+
+        write_book("<html><body><p>First edition</p></body></html>", 1);
+        let pages_v1 = index(&path).unwrap();
+        let id_v1 = archive_identity(&File::open(&path).unwrap()).unwrap();
+        let b1 = chapter(
+            File::open(&path).unwrap(),
+            &pages_v1[0].locator,
+            pages_v1[0].size,
+            pages_v1[0].crc,
+        )
+        .unwrap();
+        assert!(matches!(&b1[0], EpubBlock::Text { text, .. } if text == "First edition"));
+        {
+            let guard = ARCHIVE_POOL.lock().unwrap();
+            assert!(guard.iter().any(|(k, _)| k == &id_v1));
+        }
+
+        // Modify file in place with a distinct chapter size; pool key and chapter cache must miss and read v2.
+        write_book("<html><body><p>Second revised edition</p></body></html>", 2);
+        let pages_v2 = index(&path).unwrap();
+        let b2 = chapter(
+            File::open(&path).unwrap(),
+            &pages_v2[0].locator,
+            pages_v2[0].size,
+            pages_v2[0].crc,
+        )
+        .unwrap();
+        assert!(matches!(&b2[0], EpubBlock::Text { text, .. } if text == "Second revised edition"));
+
+        ARCHIVE_POOL
+            .lock()
+            .unwrap()
+            .retain(|(k, _)| k.size != archive_identity(&File::open(&path).unwrap()).unwrap().size);
+    }
+
+    #[test]
+    fn inline_anchors_preserve_sentences_svg_skips_desc_and_images_match_case_insensitively() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("edge-cases.epub");
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, text) in [
+            ("META-INF/container.xml", "<container><rootfiles><rootfile full-path='OPS/book.opf'/></rootfiles></container>"),
+            ("OPS/book.opf", "<package><manifest><item id='c1' href='ch1.xhtml' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='c1'/></spine></package>"),
+            ("OPS/ch1.xhtml", "<html><body><p>Hello <span id='p1'/>world<a id='fn1'>[1]</a> again.</p><svg viewBox='0 0 100 100'><desc>Generator comment noise</desc><title>Vector Title</title><image xlink:href='Images/COVER.PNG' xmlns:xlink='http://www.w3.org/1999/xlink'/></svg></body></html>"),
+        ] {
+            zip.start_file(name, opts).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.start_file("OPS/images/cover.png", opts).unwrap();
+        zip.write_all(&png_with_dimensions(600, 900)).unwrap();
+        zip.finish().unwrap();
+
+        let pages = index(&path).unwrap();
+        let blocks = chapter(
+            File::open(&path).unwrap(),
+            &pages[0].locator,
+            pages[0].size,
+            pages[0].crc,
+        )
+        .unwrap();
+
+        let texts = blocks
+            .iter()
+            .filter_map(|b| match b {
+                EpubBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(texts, vec!["Hello world[1] again."]);
+        assert!(blocks
+            .iter()
+            .any(|b| matches!(b, EpubBlock::Anchor { id } if id == "p1")));
+        assert!(blocks
+            .iter()
+            .any(|b| matches!(b, EpubBlock::Anchor { id } if id == "fn1")));
+        let illu_idx = blocks
+            .iter()
+            .position(|b| matches!(b, EpubBlock::ImageReference { locator, .. } if locator == "OPS/images/cover.png"))
+            .unwrap();
+        assert!(illustration(
+            File::open(&path).unwrap(),
+            &pages[0].locator,
+            pages[0].size,
+            pages[0].crc,
+            illu_idx
+        )
+        .unwrap()
+        .starts_with(b"\x89PNG"));
     }
 }

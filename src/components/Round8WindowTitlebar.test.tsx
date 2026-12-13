@@ -13,16 +13,18 @@ function renderCaption(extra:Partial<WindowMenuActions>={}){
  return screen.getByRole('menuitem',{name:'文件'});
 }
 it('preserves arrow scrolling when the File popup has no enabled destinations',()=>{
- const trigger=renderCaption({canAdd:false,canReveal:false});trigger.focus();fireEvent.click(trigger);
+ const trigger=renderCaption({canAdd:false,canReveal:false,canBrowse:false});trigger.focus();fireEvent.click(trigger);
  expect(within(screen.getByRole('menu')).getAllByRole('menuitem').every(item=>item.hasAttribute('disabled'))).toBe(true);
  for(const key of ['ArrowDown','ArrowUp','Home','End'])expect(fireEvent.keyDown(trigger,{key})).toBe(true);
  expect(document.activeElement).toBe(trigger);
 });
 it('moves to a valid destination, scrolls it into view and leaves the Home boundary native',()=>{
  const scroll=vi.fn();Object.defineProperty(HTMLElement.prototype,'scrollIntoView',{configurable:true,value:scroll});
- const trigger=renderCaption();fireEvent.click(trigger);const items=within(screen.getByRole('menu')).getAllByRole('menuitem');items[0].focus();
- expect(fireEvent.keyDown(items[0],{key:'ArrowDown'})).toBe(false);expect(document.activeElement).toBe(items[1]);expect(scroll).toHaveBeenCalledWith({block:'nearest',inline:'nearest'});
- expect(fireEvent.keyDown(items[1],{key:'Home'})).toBe(false);expect(document.activeElement).toBe(items[0]);expect(fireEvent.keyDown(items[0],{key:'Home'})).toBe(true);
+ const trigger=renderCaption();fireEvent.click(trigger);
+ const enabled=within(screen.getByRole('menu')).getAllByRole('menuitem').filter(item=>!item.hasAttribute('disabled'));
+ enabled[0].focus();
+ expect(fireEvent.keyDown(enabled[0],{key:'ArrowDown'})).toBe(false);expect(document.activeElement).toBe(enabled[1]);expect(scroll).toHaveBeenCalledWith({block:'nearest',inline:'nearest'});
+ expect(fireEvent.keyDown(enabled[1],{key:'Home'})).toBe(false);expect(document.activeElement).toBe(enabled[0]);expect(fireEvent.keyDown(enabled[0],{key:'Home'})).toBe(true);
 });
 it('ignores composing and modified arrows both before and after opening a popup',()=>{
  const trigger=renderCaption();trigger.focus();

@@ -1,5 +1,7 @@
-import {searchKnowledge, type KnowledgeResults} from '../lib/knowledgeSearch';
+import {searchKnowledge, type KnowledgeResults, type KnowledgeSearchSource} from '../lib/knowledgeSearch';
 import {openStudio} from '../lib/openStudio';
+import {stripMarkdownPreviewText} from '../lib/markdownDoc';
+import {workbenchV2Copy} from '../lib/workbenchV2Copy';
 import {HighlightMatch, matchExcerpt} from '../components/CommandPalette';
 import {isBookKind} from "../types/media";
 import type {SearchFilters} from "../types/incremental";
@@ -69,17 +71,18 @@ function SearchResult({ hit, index, query, coverRevision, onOpen }: { hit: Searc
 }
 
 export function SearchPage({ sourceFilter,onSourceFilterChange,filters={}, onFiltersChange, initialQuery = "", rootId, roots = [], onRootChange, onQueryChange, onOpen, onError, onResultsReady, coverRevision }: SearchPageProps) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
+  const v2 = workbenchV2Copy[language];
   const [extensions,setExtensions]=useState<string[]>([]);
   const filtersKey=JSON.stringify(filters);
   useEffect(()=>{let active=true;void Promise.resolve().then(()=>api.searchExtensions(rootId??undefined)).then(rows=>{if(active)setExtensions(rows.filter(extension=>extension.trim().length>0));}).catch(()=>{if(active)setExtensions([]);});return()=>{active=false;};},[rootId]);
   const changeFilter=(key:keyof SearchFilters,value:string)=>onFiltersChange?.({...filters,[key]:value||undefined});
   const [query, setQuery] = useState(initialQuery);
   const [results, setResults] = useState<SearchHit[]>([]);
-  const [knowledge,setKnowledge]=useState<KnowledgeResults>({works:[],notes:[],screenshots:[],failed:false});
+  const [knowledge,setKnowledge]=useState<KnowledgeResults>({works:[],notes:[],freeNotes:[],screenshots:[],starredFiles:[],failed:false});
   const [localSource,setLocalSource]=useState('');
   const source=sourceFilter??localSource;
-  const setSource=(next:string)=>{setLocalSource(next);onSourceFilterChange?.(next);};
+  const lastFetchedSource = useRef<KnowledgeSearchSource>('');
   const [loading, setLoading] = useState(false);
   const [searched, setSearched] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -90,23 +93,39 @@ export function SearchPage({ sourceFilter,onSourceFilterChange,filters={}, onFil
 
   useEffect(() => () => {window.clearTimeout(debounceTimer.current);searchRequest.current++;}, []);
 
-  const search = async (value: string) => {
+  const search = async (value: string, activeSource = source as KnowledgeSearchSource) => {
     window.clearTimeout(debounceTimer.current);
     const request = ++searchRequest.current;
     const keyword = value.trim();
-    setKnowledge({works:[],notes:[],screenshots:[],failed:false});
+    setKnowledge({works:[],notes:[],freeNotes:[],screenshots:[],starredFiles:[],failed:false});
     if (!keyword && !filters.scanRootId) { setResults([]); setSearched(false); setLoading(false); return; }
     setLoading(true);
     setResults([]);
     setSearched(true);
     try {
-      const extra = !Object.values(filters).some(v=>v!==undefined)?searchKnowledge(keyword,false,rootId??undefined):Promise.resolve({works:[],notes:[],screenshots:[],failed:false});
-      const next = await (Object.values(filters).some(v=>v!==undefined)?api.search(keyword, rootId ?? undefined, filters):api.search(keyword, rootId ?? undefined));
-      const supplementary=await extra;
-      if (request === searchRequest.current) {setResults(next);setKnowledge(supplementary);}
+      const hasWorkFilters = Object.values(filters).some(v => v !== undefined);
+      const wantKnowledge = !hasWorkFilters && activeSource !== 'works';
+      const wantWorks = hasWorkFilters || activeSource === '' || activeSource === 'works';
+      lastFetchedSource.current = activeSource;
+      const extra = wantKnowledge
+        ? searchKnowledge(keyword, false, rootId ?? undefined, activeSource)
+        : Promise.resolve({works:[],notes:[],freeNotes:[],screenshots:[],starredFiles:[],failed:false});
+      const next = await (wantWorks
+        ? (hasWorkFilters ? api.search(keyword, rootId ?? undefined, filters) : api.search(keyword, rootId ?? undefined))
+        : Promise.resolve([] as SearchHit[]));
+      const supplementary = await extra;
+      if (request === searchRequest.current) { setResults(next); setKnowledge(supplementary); }
     }
     catch (error) { if (request === searchRequest.current) onError(errorMessage(error)); }
     finally { if (request === searchRequest.current) setLoading(false); }
+  };
+
+  const setSource = (next: string) => {
+    setLocalSource(next);
+    onSourceFilterChange?.(next);
+    if (searched && (query.trim() || filters.scanRootId) && lastFetchedSource.current !== '' && lastFetchedSource.current !== next) {
+      void search(query, next as KnowledgeSearchSource);
+    }
   };
 
   const updateQuery = (value: string) => {
@@ -161,8 +180,10 @@ export function SearchPage({ sourceFilter,onSourceFilterChange,filters={}, onFil
 
   const visibleWorks = source === '' || source === 'works' ? results : [];
   const visibleNotes = source === '' || source === 'notes' ? knowledge.notes : [];
+  const visibleFreeNotes = source === '' || source === 'free-notes' ? (knowledge.freeNotes ?? []) : [];
   const visibleScreenshots = source === '' || source === 'screenshots' ? knowledge.screenshots : [];
-  const visibleCount = visibleWorks.length + visibleNotes.length + visibleScreenshots.length;
+  const visibleFiles = source === '' || source === 'files' ? (knowledge.starredFiles ?? []) : [];
+  const visibleCount = visibleWorks.length + visibleNotes.length + visibleFreeNotes.length + visibleScreenshots.length + visibleFiles.length;
 
   return (
     <section className="search-page">
@@ -180,7 +201,7 @@ export function SearchPage({ sourceFilter,onSourceFilterChange,filters={}, onFil
             <button className="button primary" disabled={(!query.trim()&&!filters.scanRootId) || loading} type="submit">{t("common.search")}</button>
         </form>
         <div className="search-extra-filters search-five-filters">
-<Select aria-label={t('knowledge.all')} value={source} onChange={event=>setSource(event.target.value)}><option value="">{t('knowledge.all')}</option><option value="works">{t('knowledge.work')}</option><option value="notes">{t('knowledge.note')}</option><option value="screenshots">{t('knowledge.screenshot')}</option></Select>
+<Select aria-label={t('knowledge.all')} value={source} onChange={event=>setSource(event.target.value)}><option value="">{t('knowledge.all')}</option><option value="works">{t('knowledge.work')}</option><option value="notes">{t('knowledge.note')}</option><option value="free-notes">{v2.freeNotesTab}</option><option value="screenshots">{t('knowledge.screenshot')}</option><option value="files">{v2.starredFileSource}</option></Select>
           <Select aria-label={t("search.scope")} value={rootId ?? "all"} onChange={event => onRootChange?.(event.target.value === "all" ? null : Number(event.target.value))}><option value="all">{t("search.allLibraries")}</option>{roots.map(root => <option key={root.id} value={root.id}>{root.displayName}</option>)}</Select>
           <Select aria-label={t('filters.media')} value={filters.mediaKind??''} onChange={e=>changeFilter('mediaKind',e.target.value)}><option value="">{t('filters.media')}</option>{(['ANIMATION','LIVE_ACTION','COMIC','EBOOK','DOUJIN','ARTBOOK'] as const).map(kind=><option key={kind} value={kind}>{t(({ANIMATION:'comic.animation',LIVE_ACTION:'library.liveAction',COMIC:'comic.name',EBOOK:'ebook.name',DOUJIN:'doujin.name',ARTBOOK:'artbook.name'} as const)[kind])}</option>)}</Select>
           <Select aria-label={t('filters.binding')} value={filters.binding??''} onChange={e=>changeFilter('binding',e.target.value)}><option value="">{t('filters.binding')}</option><option value="bound">{t('filters.bound')}</option><option value="unbound">{t('filters.unbound')}</option></Select>
@@ -199,7 +220,13 @@ export function SearchPage({ sourceFilter,onSourceFilterChange,filters={}, onFil
         {!loading&&knowledge.failed&&<p role="status">{t('knowledge.searchFailed')}</p>}
         {!loading&&<div className="knowledge-results">
           {visibleNotes.map(note=><button type="button" key={`note:${note.target.kind}:${note.target.id}`} onClick={()=>openStudio({view:'notes',target:note.target,nodeId:note.nodeId})}><span className="knowledge-source">{t('knowledge.note')}</span><span className="knowledge-entry"><strong><HighlightMatch text={note.title} query={query}/></strong><small><HighlightMatch text={matchExcerpt(note.body,query)} query={query}/></small></span></button>)}
+          {visibleFreeNotes.map(note=><button type="button" key={`freenote:${note.rootKey ?? ''}:${note.relativePath}`} onClick={()=>openStudio({view:'notes',freeNotePath:note.relativePath,...(note.rootKey?{freeNoteRootKey:note.rootKey}:{})})}><span className="knowledge-source">{v2.freeNotesTab}</span><span className="knowledge-entry"><strong><HighlightMatch text={note.title} query={query}/></strong><small><HighlightMatch text={matchExcerpt([note.folderName,note.subfolder,stripMarkdownPreviewText(note.excerpt)].filter(Boolean).join(' · '),query)} query={query}/></small></span></button>)}
           {visibleScreenshots.map(shot=><button type="button" key={`shot:${shot.id}`} onClick={()=>openStudio({view:'gallery',screenshotId:shot.id})}><span className="knowledge-source">{t('knowledge.screenshot')}</span><span className="knowledge-entry"><strong><HighlightMatch text={shot.fileName} query={query}/></strong><small><HighlightMatch text={matchExcerpt([shot.note,...shot.tags].join(' · '),query)} query={query}/></small></span></button>)}
+          {visibleFiles.map(file=>{
+            const parentDir=file.parentDir??(file.relativePath.includes('/')?file.relativePath.slice(0,file.relativePath.lastIndexOf('/')):'');
+            const summary=[file.folderAlias,parentDir||file.relativePath,file.note].filter(Boolean).join(' · ');
+            return <button type="button" key={`file:${file.folderId??0}:${file.relativePath}`} disabled={typeof file.folderId!=='number'} onClick={()=>{if(typeof file.folderId==='number')openStudio({view:'files',folderId:file.folderId,relativeDir:parentDir});}}><span className="knowledge-source">{v2.starredFileSource}</span><span className="knowledge-entry"><strong><HighlightMatch text={file.fileName} query={query}/></strong><small><HighlightMatch text={summary} query={query}/></small></span></button>;
+          })}
         </div>}
       </div>
     </section>

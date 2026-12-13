@@ -15,15 +15,18 @@ import { Icon } from "../components/Icon";
 import { LoadingState } from "../components/LoadingState";
 import { PosterGrid } from "../components/PosterGrid";
 import { OtherResourceList } from "../components/OtherResourceList";
-import { bindingDisplayTitle, canBindBangumi, canBindTmdb, nodeDisplayTitle, nodeHasVideo, nodeTypeLabel, naturalCompare } from "../lib/format";
+import { bindingDisplayTitle, canBindBangumi, canBindTmdb, compareMediaNodes, nodeDisplayTitle, nodeHasVideo, nodeTypeLabel, naturalCompare } from "../lib/format";
 import { useCoverDataUrl } from "../hooks/useCoverDataUrl";
 import { useI18n } from "../lib/i18n";
+import { useSeriesCoverMode } from "../lib/settingsStore";
 import { PosterImage } from "../components/PosterImage";
+import { hasDerivedSeriesCover, SeriesCoverArtwork } from "../components/SeriesCoverArtwork";
 import {ComicBookList} from '../components/ComicBookList';
 import {readingFiles} from '../lib/readingFiles';
 import {splitCdsResources} from '../lib/cdResources';
 import {MetadataBindingPanel} from '../components/MetadataBindingPanel';
 import {DetailCount} from '../components/DetailCount';
+import {DetailWorkbenchLinks} from '../components/DetailWorkbenchLinks';
 
 export interface WorkDetailPageProps {
   onBookMenu?:(event:React.MouseEvent,book:import('../types/comic').ComicBook)=>void;
@@ -53,7 +56,8 @@ export interface WorkDetailPageProps {
 }
 
 export function WorkDetailPage({ detail, loading, rootLabel, onRoot, onBreadcrumb, onBack, onBangumi, onOpenBangumi, onRetryCover, onRetryCoverNode, onClearBangumi, onPlay, onRevealMedia, onOpenResource, onRevealResource, onOpenChild, onBangumiNode, onMenu, coverRevision, onReadComic, viewState, onViewStateChange }: WorkDetailPageProps) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
+  const seriesCoverMode = useSeriesCoverMode();
   const episodeWatch=useEpisodeWatch(detail);
   const coverNode = detail ? { ...detail.node, binding: detail.binding } : null;
   const { coverFrameRef, coverCacheKey, coverUrl: cover, coverFailed: coverReadFailed, coverLoading, onCoverError } = useCoverDataUrl(coverNode, coverRevision);
@@ -95,23 +99,38 @@ export function WorkDetailPage({ detail, loading, rootLabel, onRoot, onBreadcrum
   const bindable = canBindBangumi(node);
   const multipleProviders = canBindTmdb(node);
   const resourceOnlyContainer = isContainer && !nodeHasVideo(node);
+  const isMultiWorkSeries = isContainer && !resourceOnlyContainer && otherFolders.length > 0;
+  const sortedOtherFolders = isMultiWorkSeries
+    ? [...otherFolders].sort((a, b) => compareMediaNodes(a, b, "release-asc", language))
+    : otherFolders;
   const coverFailed = coverReadFailed || imageFailed;
+  const showDirectCover = Boolean(cover && !coverFailed);
+  const showDerivedSeriesCover = !showDirectCover && hasDerivedSeriesCover(displayNode);
   const coverError = binding != null && !coverLoading && (Boolean(binding.coverDownloadError) || !cover || coverFailed);
+  const coverPlaceholder = (
+    <>
+      <Icon name={isContainer ? "folder-open" : "work"} />
+      <span>{coverError ? t("detail.coverFailed") : isContainer ? t("detail.resourceContainer") : t("detail.noCover")}</span>
+      {bindable && (!isMultiWorkSeries || binding != null) && (coverError ? <button onClick={() => onRetryCover(imageFailed)} type="button"><Icon name="refresh" />{t("detail.retrieveAgain")}</button> : <button onClick={onBangumi} type="button"><Icon name={multipleProviders ? "match" : "bangumi"} />{multipleProviders ? t("layout.match") : t("provider.bangumi")}</button>)}
+    </>
+  );
+  const showEpisodeProgressBar = (!isMultiWorkSeries || mediaFiles.length > 0)
+    && (mediaFiles.length+nested.length>0||Boolean(episodeWatch.data&&(episodeWatch.data.totalEpisodes+episodeWatch.data.totalFiles)>0)||episodeWatch.error);
   return (
     <section className="detail-page" aria-busy={loading}>
       <header className="detail-toolbar"><button className="back-button" onClick={onBack} type="button"><Icon name="arrow-left" />{t("detail.back")}</button><Breadcrumb rootLabel={rootLabel} items={detail.breadcrumbs} currentNodeId={node.id} onRoot={onRoot} onNode={onBreadcrumb} /></header>
       <div className="detail-content" inert={loading}>
         {metadataError&&<p className="inline-error" role="alert">{metadataError}</p>}
         <section className="detail-hero">
-          <div ref={coverFrameRef} className={`detail-cover ${cover && !coverFailed ? "has-cover" : ""}`}>{cover && !coverFailed ? <PosterImage alt={t("detail.coverAlt", { title })} cacheKey={coverCacheKey} onError={() => {setImageFailed(true);onCoverError?.();}} src={cover} /> : <><Icon name={isContainer ? "folder-open" : "work"} /><span>{coverError ? t("detail.coverFailed") : isContainer ? t("detail.resourceContainer") : t("detail.noCover")}</span>{bindable && (coverError ? <button onClick={() => onRetryCover(imageFailed)} type="button"><Icon name="refresh" />{t("detail.retrieveAgain")}</button> : <button onClick={onBangumi} type="button"><Icon name={multipleProviders ? "match" : "bangumi"} />{multipleProviders ? t("layout.match") : t("provider.bangumi")}</button>)}</>}</div>
+          <div ref={coverFrameRef} className={`detail-cover ${showDirectCover || showDerivedSeriesCover ? "has-cover" : ""}`}>{showDirectCover ? <PosterImage alt={t("detail.coverAlt", { title })} cacheKey={coverCacheKey} onError={() => {setImageFailed(true);onCoverError?.();}} src={cover!} /> : showDerivedSeriesCover ? <SeriesCoverArtwork alt={t("detail.coverAlt", { title })} coverRevision={coverRevision} fallback={coverPlaceholder} mode={seriesCoverMode} node={displayNode} priority="high" /> : coverPlaceholder}</div>
           <div className="detail-copy">
             <p className="eyebrow">{nodeTypeLabel(node.nodeType)}{node.manualTypeOverride && ` · ${t("node.manual")}`}</p>
             <h1>{title}</h1>
             {!workSources && <p className="detail-folder-name" title={node.folderName}>{node.folderName}</p>}
             {!workSources && <p className="detail-path" title={`${node.absolutePath} (${t("menu.copyPath")})`} onClick={() => { void navigator.clipboard?.writeText(node.absolutePath); }}>{node.absolutePath}</p>}
-            <div className="detail-stats"><span><strong>{displayVideoCount}</strong> {t("detail.totalWorkVideos")}</span>{reading.count>0&&<DetailCount count={reading.count} message="comic.readableCount"/>}<span><strong>{resourceFiles.length}</strong> {t("detail.otherFileCount", { count: "" }).trim()}</span><span><strong>{visibleChildFolderCount}</strong> {t("detail.childDirectoryCount", { count: "" }).trim()}</span></div>
+            <div className="detail-stats"><span><strong>{displayVideoCount}</strong> {t("detail.totalWorkVideos")}</span>{reading.count>0&&<DetailCount count={reading.count} message="comic.readableCount"/>}<span><strong>{resourceFiles.length}</strong> {t("detail.otherFileCount", { count: "" }).trim()}</span>{isMultiWorkSeries ? <span><strong>{sortedOtherFolders.length}</strong> {t("detail.seriesWorkCount", { count: "" }).trim()}</span> : <span><strong>{visibleChildFolderCount}</strong> {t("detail.childDirectoryCount", { count: "" }).trim()}</span>}</div>
           <div className="detail-actions">{firstPlayable&&<button className="button primary" type="button" onClick={()=>void episodeWatch.playPreferred([...mediaFiles,...nested.map(entry=>entry.file)],firstPlayable,onPlay)} aria-label={t("files.playNamed",{name:episodeWatch.data?.latestWatchedFileName??firstPlayable.fileName})} title={episodeWatch.data?.latestWatchedFileName??firstPlayable.fileName}><Icon name="play"/>{t("layout.play")}</button>}{node.workView&&workSources&&workSources.length>1&&<Select className="detail-book-source" aria-label={t("works.chooseSource")} value={stateNode?.id??""} onChange={event=>setMetadataSource(Number(event.target.value)||null)}><option value="">{t("works.chooseSource")}</option>{workSources.map(source=><option key={source.id} value={source.id}>{source.folderName}</option>)}</Select>}{stateNode&&editableDetailNode(stateNode)&&<><CollectionStatusControl target={{kind:'NODE',id:stateNode.id}}/><CoverButton target={{kind:'NODE',id:stateNode.id}}/></>}<button className="button ghost detail-more" onClick={(event) => onMenu(event, node)} aria-label={t("detail.organize")} title={t("detail.organize")} type="button"><Icon name="more" /></button></div>
-            {bindable && !node.tmdbBinding?.active && <MetadataBindingPanel provider="Bangumi" subjectId={binding?.providerSubjectId} label={binding?t("detail.bound", {id:binding.providerSubjectId}):t("provider.bangumi")} title={binding?bindingDisplayTitle(displayNode)??title:t("detail.unbound")} openLabel={t("detail.openBangumi")} onOpen={binding?onOpenBangumi:undefined} error={coverError?<><Icon name="warning"/>{t("detail.bindingCoverFailed")}</>:undefined}>
+            {bindable && !node.tmdbBinding?.active && (!isMultiWorkSeries || binding != null) && <MetadataBindingPanel provider="Bangumi" subjectId={binding?.providerSubjectId} label={binding?t("detail.bound", {id:binding.providerSubjectId}):t("provider.bangumi")} title={binding?bindingDisplayTitle(displayNode)??title:t("detail.unbound")} openLabel={t("detail.openBangumi")} onOpen={binding?onOpenBangumi:undefined} error={coverError?<><Icon name="warning"/>{t("detail.bindingCoverFailed")}</>:undefined}>
               <button className="button secondary" onClick={onBangumi} type="button">{binding ? t("detail.changeBinding") : t("detail.searchAdd")}</button>
               {binding && coverError && <button className="icon-button" aria-label={t("detail.retryCoverAria")} onClick={() => onRetryCover(imageFailed)} title={t("detail.retryCover")} type="button"><Icon name="refresh" /></button>}
               {binding && <button className="icon-button" aria-label={t("detail.clearBindingAria")} onClick={onClearBangumi} title={t("detail.clearBinding")} type="button"><Icon name="trash" /></button>}
@@ -124,11 +143,12 @@ export function WorkDetailPage({ detail, loading, rootLabel, onRoot, onBreadcrum
           </div>
         </section>
 
-        <DetailUtility note={stateNode&&editableDetailNode(stateNode)&&<PrivateNote key={`node-${stateNode.id}`} target={{kind:'NODE',id:stateNode.id}} detail/>} progress={mediaFiles.length+nested.length>0||Boolean(episodeWatch.data&&(episodeWatch.data.totalEpisodes+episodeWatch.data.totalFiles)>0)||episodeWatch.error?<EpisodeWatchSummary watch={episodeWatch}/>:null}/>
+        <DetailUtility note={stateNode&&editableDetailNode(stateNode)&&<PrivateNote key={`node-${stateNode.id}`} target={{kind:'NODE',id:stateNode.id}} detail/>} progress={showEpisodeProgressBar?<EpisodeWatchSummary watch={episodeWatch}/>:null}/>
+        {stateNode&&editableDetailNode(stateNode)&&<DetailWorkbenchLinks target={{kind:'NODE',id:stateNode.id}} nodeId={stateNode.id}/>}
         {hasTabContent&&<DetailVideoTabs detail={detail} watch={episodeWatch} cdsFiles={cdsFiles} cdsFolders={cdsFolders} spFiles={spFiles} spFolders={spFolders} selectedSection={viewState?.videoSection} onSectionChange={(videoSection) => onViewStateChange?.({ videoSection })} onPlay={onPlay} onReveal={onRevealMedia} onOpenResource={onOpenResource} onRevealResource={onRevealResource} onOpenChild={onOpenChild} onMenu={onMenu}/>}
         {!hasTabContent&&!isContainer&&<EmptyState compact icon="file" title={t('detail.noVideoTitle')} description={t('detail.noVideoDescription')}/>}
 
-        {isContainer && !resourceOnlyContainer && otherFolders.length > 0 && <section className="content-section child-section"><div className="section-heading"><div><h2>{t("detail.children")}</h2></div><span>{t("browse.nodeCount", { count: otherFolders.length })}</span></div><PosterGrid nodes={otherFolders} viewMode="grid" onOpen={onOpenChild} onMenu={onMenu} onBangumi={onBangumiNode} onRetryCover={onRetryCoverNode} coverRevision={coverRevision} /></section>}
+        {isMultiWorkSeries && <section className="content-section child-section"><div className="section-heading"><div><h2>{t("detail.children")}</h2></div><span>{t("card.workCount", { count: sortedOtherFolders.length })}</span></div><PosterGrid nodes={sortedOtherFolders} viewMode="grid" onOpen={onOpenChild} onMenu={onMenu} onBangumi={onBangumiNode} onRetryCover={onRetryCoverNode} coverRevision={coverRevision} /></section>}
 
         {reading.count>0&&<section className="content-section comic-reading-section"><div className="section-heading"><div><h2>{t('book.readableFiles')}</h2></div><span>{t('comic.books',{count:reading.count})}</span></div><ComicBookList books={reading.books} resources={reading.readable} onRead={(book,list)=>onReadComic?.(book,list)} onReadResource={onOpenResource} onRevealResource={onRevealResource}/></section>}
 

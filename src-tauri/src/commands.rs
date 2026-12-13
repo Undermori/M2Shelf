@@ -2828,6 +2828,7 @@ mod tests {
             auto_check_updates: true,
             auto_scan_on_startup: true,
             all_resources_flattened: false,
+            series_cover_mode: crate::models::SeriesCoverMode::Collage,
         };
         assert!(settings.validate_path_lengths().is_ok());
         settings.mpv_path = Some("x".repeat(crate::models::MAX_SETTINGS_PATH_CHARS + 1));
@@ -3276,7 +3277,13 @@ pub async fn import_workspace_folder(
         if state.update_exit_in_progress.load(Ordering::SeqCst) {
             return Err("BACKUP_BUSY".into());
         }
-        crate::workspace_files::import(&state.database, path)
+        let folder = crate::workspace_files::import(&state.database, path)?;
+        if let Ok(data) = app.path().app_data_dir() {
+            state
+                .workbench_watcher
+                .refresh_if_active(&app, &state.database, &data);
+        }
+        Ok(folder)
     })
     .await
     .map_err(|_| "WORKSPACE_READ_FAILED")?
@@ -3297,11 +3304,19 @@ pub async fn update_workspace_folder(
     .map_err(|_| "WORKSPACE_READ_FAILED")?
 }
 #[tauri::command]
-pub async fn remove_workspace_folder(folder_id: i64, state: State<'_, AppState>) -> AppResult<()> {
-    let db = state.database.clone();
-    tauri::async_runtime::spawn_blocking(move || crate::workspace_files::remove(&db, folder_id))
-        .await
-        .map_err(|_| "WORKSPACE_READ_FAILED")?
+pub async fn remove_workspace_folder(folder_id: i64, app: AppHandle) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        crate::workspace_files::remove(&state.database, folder_id)?;
+        if let Ok(data) = app.path().app_data_dir() {
+            state
+                .workbench_watcher
+                .refresh_if_active(&app, &state.database, &data);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "WORKSPACE_READ_FAILED")?
 }
 #[tauri::command]
 pub async fn list_workspace_entries(
@@ -3309,11 +3324,78 @@ pub async fn list_workspace_entries(
     relative_dir: String,
     sort_by: String,
     descending: bool,
+    recursive: Option<bool>,
     state: State<'_, AppState>,
 ) -> AppResult<crate::workspace_files::WorkspaceListing> {
     let db = state.database.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::workspace_files::list(&db, folder_id, relative_dir, sort_by, descending)
+        crate::workspace_files::list_with_options(
+            &db,
+            folder_id,
+            relative_dir,
+            sort_by,
+            descending,
+            recursive.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|_| "WORKSPACE_READ_FAILED")?
+}
+#[tauri::command]
+pub async fn list_workspace_virtual(
+    mode: String,
+    query: String,
+    sort_by: Option<String>,
+    descending: Option<bool>,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<crate::workspace_files::WorkspaceEntry>> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace_files::list_virtual(
+            &db,
+            mode,
+            query,
+            sort_by.unwrap_or_else(|| "MODIFIED".into()),
+            descending.unwrap_or(true),
+        )
+    })
+    .await
+    .map_err(|_| "WORKSPACE_READ_FAILED")?
+}
+#[tauri::command]
+pub async fn update_workspace_file_meta(
+    folder_id: i64,
+    relative_path: String,
+    starred: bool,
+    note: String,
+    tags: Vec<String>,
+    expected_meta_updated_at: Option<String>,
+    state: State<'_, AppState>,
+) -> AppResult<crate::workspace_files::WorkspaceFileMeta> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace_files::update_file_meta(
+            &db,
+            folder_id,
+            relative_path,
+            starred,
+            note,
+            tags,
+            expected_meta_updated_at,
+        )
+    })
+    .await
+    .map_err(|_| "WORKSPACE_READ_FAILED")?
+}
+#[tauri::command]
+pub async fn batch_update_workspace_starred(
+    items: Vec<crate::workspace_files::WorkspaceStarTarget>,
+    starred: bool,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<crate::workspace_files::WorkspaceFileMeta>> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace_files::batch_update_starred(&db, items, starred)
     })
     .await
     .map_err(|_| "WORKSPACE_READ_FAILED")?
@@ -3329,6 +3411,80 @@ pub async fn read_workspace_thumbnail(
     tauri::async_runtime::spawn_blocking(move || {
         crate::workspace_files::thumbnail(&db, folder_id, relative_path, revision)
             .map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(|_| "WORKSPACE_READ_FAILED")?
+}
+#[tauri::command]
+pub async fn read_workspace_preview(
+    folder_id: i64,
+    relative_path: String,
+    revision: String,
+    state: State<'_, AppState>,
+) -> AppResult<tauri::ipc::Response> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace_files::preview_image(&db, folder_id, relative_path, revision)
+            .map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(|_| "WORKSPACE_READ_FAILED")?
+}
+#[tauri::command]
+pub async fn inspect_workspace_file(
+    folder_id: i64,
+    relative_path: String,
+    revision: String,
+    state: State<'_, AppState>,
+) -> AppResult<crate::workspace_files::WorkspaceFilePreviewInfo> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace_files::inspect_file(&db, folder_id, relative_path, revision)
+    })
+    .await
+    .map_err(|_| "WORKSPACE_READ_FAILED")?
+}
+#[tauri::command]
+pub async fn read_workspace_text_preview(
+    folder_id: i64,
+    relative_path: String,
+    revision: String,
+    state: State<'_, AppState>,
+) -> AppResult<crate::workspace_files::WorkspaceTextPreview> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace_files::read_text_preview(&db, folder_id, relative_path, revision)
+    })
+    .await
+    .map_err(|_| "WORKSPACE_READ_FAILED")?
+}
+#[tauri::command]
+pub async fn read_workspace_pdf_range(
+    folder_id: i64,
+    relative_path: String,
+    revision: String,
+    begin: u64,
+    end: u64,
+    state: State<'_, AppState>,
+) -> AppResult<tauri::ipc::Response> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace_files::read_pdf_range(&db, folder_id, relative_path, revision, begin, end)
+            .map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(|_| "WORKSPACE_READ_FAILED")?
+}
+#[tauri::command]
+pub async fn copy_workspace_image_to_clipboard(
+    folder_id: i64,
+    relative_path: String,
+    revision: String,
+    state: State<'_, AppState>,
+) -> AppResult<()> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace_files::copy_image_to_clipboard(&db, folder_id, relative_path, revision)
     })
     .await
     .map_err(|_| "WORKSPACE_READ_FAILED")?
@@ -3389,6 +3545,20 @@ pub async fn drag_workspace_file(
     crate::workspace_drag::start(app, vec![source]).await
 }
 #[tauri::command]
+pub async fn drag_workspace_files(
+    items: Vec<crate::workspace_files::WorkspaceDragItem>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<bool> {
+    let db = state.database.clone();
+    let sources = tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace_files::drag_sources_batch(&db, items)
+    })
+    .await
+    .map_err(|_| "WORKSPACE_READ_FAILED")??;
+    crate::workspace_drag::start(app, sources).await
+}
+#[tauri::command]
 pub async fn drag_screenshots(
     selection: Vec<crate::screenshot_gallery::DragSelection>,
     app: AppHandle,
@@ -3403,6 +3573,429 @@ pub async fn drag_screenshots(
     crate::workspace_drag::start(app, sources).await
 }
 #[tauri::command]
+pub async fn copy_screenshot_to_clipboard(
+    image_id: i64,
+    revision: String,
+    state: State<'_, AppState>,
+) -> AppResult<()> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::screenshot_gallery::copy_to_clipboard(&db, image_id, revision)
+    })
+    .await
+    .map_err(|_| "SCREENSHOT_READ_FAILED")?
+}
+#[tauri::command]
+pub async fn get_target_workbench_links(
+    target: crate::collection::Target,
+    state: State<'_, AppState>,
+) -> AppResult<crate::screenshot_gallery::TargetWorkbenchLinks> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::screenshot_gallery::target_links(&db, target)
+    })
+    .await
+    .map_err(|_| "SCREENSHOT_READ_FAILED")?
+}
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn apply_workbench_cover(
+    target: crate::collection::Target,
+    source_kind: String,
+    screenshot_id: Option<i64>,
+    folder_id: Option<i64>,
+    relative_path: Option<String>,
+    revision: String,
+    state: State<'_, AppState>,
+) -> AppResult<i64> {
+    let db = state.database.clone();
+    let root = active_cover_cache_directory(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = match source_kind.as_str() {
+            "SCREENSHOT" => {
+                let id = screenshot_id.ok_or("COVER_SELECTION_INVALID")?;
+                crate::screenshot_gallery::read_for_cover(&db, id, revision)?
+            }
+            "WORKSPACE" => {
+                let fid = folder_id.ok_or("COVER_SELECTION_INVALID")?;
+                let rel = relative_path.ok_or("COVER_SELECTION_INVALID")?;
+                crate::workspace_files::read_for_cover(&db, fid, rel, revision)?
+            }
+            _ => return Err("COVER_SELECTION_INVALID".into()),
+        };
+        crate::cover_selection::apply_from_bytes(&db, &root, target, &bytes)
+    })
+    .await
+    .map_err(|_| "COVER_SELECTION_INVALID")?
+}
+#[tauri::command]
+pub async fn set_workbench_watch_active(active: bool, app: AppHandle) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let data = app
+            .path()
+            .app_data_dir()
+            .map_err(|_| "WORKSPACE_READ_FAILED")?;
+        state
+            .workbench_watcher
+            .set_active(&app, &state.database, &data, active);
+        Ok(())
+    })
+    .await
+    .map_err(|_| "WORKSPACE_READ_FAILED")?
+}
+#[tauri::command]
+pub async fn get_free_notes_directory(state: State<'_, AppState>) -> AppResult<Option<String>> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::free_notes::get_directory(&db))
+        .await
+        .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn set_free_notes_directory(
+    directory: Option<String>,
+    app: AppHandle,
+) -> AppResult<Option<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_scan_lifecycle(&state);
+        if state.update_exit_in_progress.load(Ordering::SeqCst) {
+            return Err("BACKUP_BUSY".into());
+        }
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        let next = crate::free_notes::set_directory(&state.database, &data, directory)?;
+        state
+            .workbench_watcher
+            .refresh_if_active(&app, &state.database, &data);
+        Ok(next)
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn open_free_notes_directory(app: AppHandle) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        crate::free_notes::open_directory(&state.database, &data)
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn list_free_notes(
+    query: String,
+    subfolder: Option<String>,
+    sort: Option<String>,
+    app: AppHandle,
+) -> AppResult<crate::free_notes::FreeNotesListing> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        crate::free_notes::list_notes(&state.database, &data, query, subfolder, sort)
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn list_free_note_folders(
+    query: String,
+    sort: Option<String>,
+    app: AppHandle,
+) -> AppResult<Vec<crate::free_notes::FreeNotesListing>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        crate::free_notes::list_folders(&state.database, &data, query, sort)
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn add_free_note_folder(
+    directory: String,
+    app: AppHandle,
+) -> AppResult<crate::free_notes::FreeNoteFolderInfo> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_scan_lifecycle(&state);
+        if state.update_exit_in_progress.load(Ordering::SeqCst) {
+            return Err("BACKUP_BUSY".into());
+        }
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        let added = crate::free_notes::add_folder(&state.database, &data, directory)?;
+        state
+            .workbench_watcher
+            .refresh_if_active(&app, &state.database, &data);
+        Ok(added)
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn remove_free_note_folder(root_key: String, app: AppHandle) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_scan_lifecycle(&state);
+        if state.update_exit_in_progress.load(Ordering::SeqCst) {
+            return Err("BACKUP_BUSY".into());
+        }
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        crate::free_notes::remove_folder(&state.database, &root_key)?;
+        state
+            .workbench_watcher
+            .refresh_if_active(&app, &state.database, &data);
+        Ok(())
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn open_free_note_folder(
+    root_key: String,
+    subfolder: Option<String>,
+    app: AppHandle,
+) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_scan_lifecycle(&state);
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        crate::free_notes::open_folder_for_root(
+            &state.database,
+            &data,
+            &root_key,
+            subfolder.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn delete_free_note_folder(
+    subfolder: String,
+    expected_root_key: String,
+    allow_non_empty: bool,
+    app: AppHandle,
+) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_scan_lifecycle(&state);
+        if state.update_exit_in_progress.load(Ordering::SeqCst) {
+            return Err("BACKUP_BUSY".into());
+        }
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        crate::free_notes::delete_folder_for_root(
+            &state.database,
+            &data,
+            &expected_root_key,
+            &subfolder,
+            allow_non_empty,
+        )
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn read_free_note(
+    relative_path: String,
+    expected_root_key: String,
+    app: AppHandle,
+) -> AppResult<crate::free_notes::FreeNoteDocument> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_scan_lifecycle(&state);
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        crate::free_notes::read_note_for_root(
+            &state.database,
+            &data,
+            &expected_root_key,
+            &relative_path,
+        )
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn create_free_note(
+    subfolder: String,
+    title: String,
+    initial_body: String,
+    expected_root_key: String,
+    app: AppHandle,
+) -> AppResult<crate::free_notes::FreeNoteDocument> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_scan_lifecycle(&state);
+        if state.update_exit_in_progress.load(Ordering::SeqCst) {
+            return Err("BACKUP_BUSY".into());
+        }
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        crate::free_notes::create_note_for_root(
+            &state.database,
+            &data,
+            &expected_root_key,
+            &subfolder,
+            &title,
+            &initial_body,
+        )
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn create_free_note_folder(
+    parent_subfolder: String,
+    folder_name: String,
+    expected_root_key: String,
+    app: AppHandle,
+) -> AppResult<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_scan_lifecycle(&state);
+        if state.update_exit_in_progress.load(Ordering::SeqCst) {
+            return Err("BACKUP_BUSY".into());
+        }
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        crate::free_notes::create_folder_for_root(
+            &state.database,
+            &data,
+            &expected_root_key,
+            &parent_subfolder,
+            &folder_name,
+        )
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn save_free_note(
+    relative_path: String,
+    body: String,
+    expected_revision: String,
+    expected_root_key: String,
+    app: AppHandle,
+) -> AppResult<crate::free_notes::FreeNoteDocument> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_scan_lifecycle(&state);
+        if state.update_exit_in_progress.load(Ordering::SeqCst) {
+            return Err("BACKUP_BUSY".into());
+        }
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        crate::free_notes::save_note_for_root(
+            &state.database,
+            &data,
+            &expected_root_key,
+            &relative_path,
+            &body,
+            &expected_revision,
+        )
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn rename_free_note(
+    relative_path: String,
+    new_title: String,
+    expected_root_key: String,
+    app: AppHandle,
+) -> AppResult<crate::free_notes::FreeNoteDocument> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_scan_lifecycle(&state);
+        if state.update_exit_in_progress.load(Ordering::SeqCst) {
+            return Err("BACKUP_BUSY".into());
+        }
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        crate::free_notes::rename_note_for_root(
+            &state.database,
+            &data,
+            &expected_root_key,
+            &relative_path,
+            &new_title,
+        )
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn delete_free_note(
+    relative_path: String,
+    expected_revision: String,
+    expected_root_key: String,
+    app: AppHandle,
+) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_scan_lifecycle(&state);
+        if state.update_exit_in_progress.load(Ordering::SeqCst) {
+            return Err("BACKUP_BUSY".into());
+        }
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        crate::free_notes::delete_note_for_root(
+            &state.database,
+            &data,
+            &expected_root_key,
+            &relative_path,
+            &expected_revision,
+        )
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn reveal_free_note(
+    relative_path: String,
+    expected_root_key: String,
+    app: AppHandle,
+) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_scan_lifecycle(&state);
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        crate::free_notes::reveal_note_for_root(
+            &state.database,
+            &data,
+            &expected_root_key,
+            &relative_path,
+        )
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
+pub async fn read_free_note_asset(
+    relative_path: String,
+    asset_path: String,
+    expected_root_key: String,
+    app: AppHandle,
+) -> AppResult<tauri::ipc::Response> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_scan_lifecycle(&state);
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_ASSET")?;
+        crate::free_notes::read_note_asset_for_root(
+            &state.database,
+            &data,
+            &expected_root_key,
+            &relative_path,
+            &asset_path,
+        )
+        .map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_ASSET")?
+}
+#[tauri::command]
+pub async fn read_external_markdown_file(
+    path: String,
+) -> AppResult<crate::free_notes::FreeNoteDocument> {
+    tauri::async_runtime::spawn_blocking(move || crate::free_notes::read_external_file(&path))
+        .await
+        .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
 pub async fn import_screenshot_folder(
     path: String,
     app: AppHandle,
@@ -3413,7 +4006,13 @@ pub async fn import_screenshot_folder(
         if state.update_exit_in_progress.load(Ordering::SeqCst) {
             return Err("BACKUP_BUSY".into());
         }
-        crate::screenshot_gallery::import(&state.database, path)
+        let folder = crate::screenshot_gallery::import(&state.database, path)?;
+        if let Ok(data) = app.path().app_data_dir() {
+            state
+                .workbench_watcher
+                .refresh_if_active(&app, &state.database, &data);
+        }
+        Ok(folder)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3444,11 +4043,19 @@ pub async fn update_screenshot_folder(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-pub async fn remove_screenshot_folder(folder_id: i64, state: State<'_, AppState>) -> AppResult<()> {
-    let db = state.database.clone();
-    tauri::async_runtime::spawn_blocking(move || crate::screenshot_gallery::remove(&db, folder_id))
-        .await
-        .map_err(|e| e.to_string())?
+pub async fn remove_screenshot_folder(folder_id: i64, app: AppHandle) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        crate::screenshot_gallery::remove(&state.database, folder_id)?;
+        if let Ok(data) = app.path().app_data_dir() {
+            state
+                .workbench_watcher
+                .refresh_if_active(&app, &state.database, &data);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
@@ -3457,6 +4064,9 @@ pub async fn list_screenshots(
     query: String,
     target: Option<crate::collection::Target>,
     starred_only: bool,
+    unlinked_only: Option<bool>,
+    untagged_only: Option<bool>,
+    orientation: Option<String>,
     offset: i64,
     limit: i64,
     tag: Option<String>,
@@ -3466,12 +4076,15 @@ pub async fn list_screenshots(
 ) -> AppResult<crate::screenshot_gallery::ScreenshotPage> {
     let db = state.database.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::screenshot_gallery::list_filtered(
+        crate::screenshot_gallery::list_filtered_v2(
             &db,
             folder_id,
             query,
             target,
             starred_only,
+            unlinked_only.unwrap_or(false),
+            untagged_only.unwrap_or(false),
+            orientation,
             offset,
             limit,
             tag,
@@ -3525,6 +4138,20 @@ pub async fn update_screenshot(
         crate::screenshot_gallery::update_image(
             &db, image_id, revision, note, tags, starred, target,
         )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn set_screenshot_starred(
+    image_id: i64,
+    revision: String,
+    starred: bool,
+    state: State<'_, AppState>,
+) -> AppResult<crate::screenshot_gallery::ScreenshotImage> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::screenshot_gallery::set_starred(&db, image_id, revision, starred)
     })
     .await
     .map_err(|e| e.to_string())?

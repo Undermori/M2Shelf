@@ -9,7 +9,9 @@ import { Icon } from "./Icon";
 import { useCoverDataUrl } from "../hooks/useCoverDataUrl";
 import { usePosterViewportLifecycle } from "../hooks/usePosterViewportLifecycle";
 import { useI18n } from "../lib/i18n";
+import { useSeriesCoverMode } from "../lib/settingsStore";
 import { PosterImage } from "./PosterImage";
+import { hasDerivedSeriesCover, SeriesCoverArtwork } from "./SeriesCoverArtwork";
 
 interface MediaCardProps {
   node: MediaNode;
@@ -38,15 +40,17 @@ function CardSummary({node}:{node:MediaNode}) {
   const label=cardProgressLabel(t,book,progress,status||undefined);
   const videos=node.totalVideoCount??node.directVideoCount??0;
   const container=node.nodeType==='CONTAINER'||node.nodeType==='MIXED';
+  const seriesWorks=node.nodeType==='CONTAINER'&&!book?(node.childMediaBranchCount??0):0;
   return <small className="card-summary" title={label||undefined}>
-    {label&&<>{label}<span aria-hidden="true"> · </span></>}{book?t('comic.books',{count:node.totalComicBookCount??0}):videos>0?t('card.videoCount',{count:videos}):container?t('card.childCount',{count:node.childMediaBranchCount??0}):t('card.awaitingScan')}
+    {label&&<>{label}<span aria-hidden="true"> · </span></>}{book?t('comic.books',{count:node.totalComicBookCount??0}):seriesWorks>0?t('card.workCount',{count:seriesWorks}):videos>0?t('card.videoCount',{count:videos}):container?t('card.childCount',{count:node.childMediaBranchCount??0}):t('card.awaitingScan')}
   </small>;
 }
 
 function MediaCardComponent({ node, viewMode, onOpen, onMenu, onBangumi, onRetryCover, coverRevision, watchedAt, showModifiedTime = false, editMode = false, selected = false, onSelect }: MediaCardProps) {
   const { t } = useI18n();
+  const seriesCoverMode = useSeriesCoverMode();
   const cardRef = useRef<HTMLElement>(null);
-  const hasCachedCover = Boolean(node.coverCachePath ?? node.binding?.coverCachePath) || ["COMIC","EBOOK","DOUJIN","ARTBOOK"].includes(node.mediaKind ?? "") && (node.totalComicBookCount ?? 0) > 0;
+  const hasCachedCover = Boolean(node.coverCachePath ?? node.binding?.coverCachePath) || hasDerivedSeriesCover(node) || ["COMIC","EBOOK","DOUJIN","ARTBOOK"].includes(node.mediaKind ?? "") && (node.totalComicBookCount ?? 0) > 0;
   const { coverRequested, coverVisible, visibleRef } = usePosterViewportLifecycle(cardRef, node.id, {
     activationMarginPx: 3_000,
     retentionEnabled: hasCachedCover,
@@ -56,11 +60,20 @@ function MediaCardComponent({ node, viewMode, onOpen, onMenu, onBangumi, onRetry
   const [imageFailed, setImageFailed] = useState(false);
   useEffect(() => setImageFailed(false), [cover]);
   const container = node.nodeType === "CONTAINER" || node.nodeType === "MIXED";
+  const isMultiWorkSeriesCard = node.nodeType === "CONTAINER" && !isBookKind(node.mediaKind) && (node.childMediaBranchCount ?? 0) > 0;
   const bindable = canBindBangumi(node);
   const multipleProviders = canBindTmdb(node);
   const title = nodeDisplayTitle(node);
   const coverFailed = coverReadFailed || imageFailed;
+  const showDirectCover = Boolean(cover && !coverFailed);
+  const showDerivedSeriesCover = !showDirectCover && hasDerivedSeriesCover(node);
   const coverError = node.binding != null && !coverLoading && (Boolean(node.binding.coverDownloadError) || !cover || coverFailed);
+  const placeholderCover = (
+    <span className="cover-placeholder">
+      <span className="cover-art"><Icon name={container ? "folder-open" : isBookKind(node.mediaKind) ? "book" : "work"} /></span>
+      <small>{coverError ? t("card.coverFailed") : container ? t("card.resourceContainer") : t("card.noCover")}</small>
+    </span>
+  );
 
   return (
     <article
@@ -69,13 +82,17 @@ function MediaCardComponent({ node, viewMode, onOpen, onMenu, onBangumi, onRetry
       onContextMenu={(event) => { event.preventDefault(); onMenu(event, node); }}
     >
       <button aria-pressed={editMode ? selected : undefined} className="media-card-open" onClick={() => editMode ? onSelect?.(node) : onOpen(node)} type="button">
-        <span ref={coverFrameRef} className={`cover-frame ${cover ? "has-cover" : ""} ${container ? "is-container" : ""}`}>
-          {cover && !coverFailed ? <PosterImage active={coverVisible} alt={t("card.coverAlt", { title })} cacheKey={coverCacheKey} onError={() => {setImageFailed(true);onCoverError?.();}} src={cover} /> : (
-            <span className="cover-placeholder">
-              <span className="cover-art"><Icon name={container ? "folder-open" : isBookKind(node.mediaKind) ? "book" : "work"} /></span>
-              <small>{coverError ? t("card.coverFailed") : container ? t("card.resourceContainer") : t("card.noCover")}</small>
-            </span>
-          )}
+        <span ref={coverFrameRef} className={`cover-frame ${showDirectCover || showDerivedSeriesCover ? "has-cover" : ""} ${container ? "is-container" : ""}`}>
+          {showDirectCover ? <PosterImage active={coverVisible} alt={t("card.coverAlt", { title })} cacheKey={coverCacheKey} onError={() => {setImageFailed(true);onCoverError?.();}} src={cover!} /> : showDerivedSeriesCover ? (
+            <SeriesCoverArtwork
+              active={coverVisible}
+              alt={t("card.coverAlt", { title })}
+              coverRevision={coverRevision}
+              fallback={placeholderCover}
+              mode={seriesCoverMode}
+              node={node}
+            />
+          ) : placeholderCover}
           {viewMode === "grid" && <span className="type-pill system-tag" title={mediaBadge(node)}>{mediaBadge(node)}</span>}
           {editMode && <span aria-hidden="true" className="selection-indicator"><Icon name={selected ? "check" : "plus"} /></span>}
         </span>
@@ -94,7 +111,7 @@ function MediaCardComponent({ node, viewMode, onOpen, onMenu, onBangumi, onRetry
           {viewMode === "list" && !node.binding && <span className="card-path">{node.absolutePath}</span>}
         </span>
       </button>
-      {!editMode && bindable && !node.binding && !node.tmdbBinding?.active && (
+      {!editMode && bindable && !isMultiWorkSeriesCard && !node.binding && !node.tmdbBinding?.active && (
         <button className="quick-bind" onClick={() => onBangumi(node)} title={t(multipleProviders ? "detail.searchAdd" : "card.searchCover")} type="button"><Icon name={multipleProviders ? "match" : "bangumi"} /><span>{t(multipleProviders ? "layout.match" : "provider.bangumi")}</span></button>
       )}
       {!editMode && bindable && node.binding && coverError && (

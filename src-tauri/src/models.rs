@@ -84,6 +84,8 @@ pub enum CollectionSort {
     #[default]
     TitleAsc,
     TitleDesc,
+    ReleaseAsc,
+    ReleaseDesc,
     AddedDesc,
     AddedAsc,
     ModifiedDesc,
@@ -97,6 +99,8 @@ impl CollectionSort {
         match self {
             Self::TitleAsc => "title-asc",
             Self::TitleDesc => "title-desc",
+            Self::ReleaseAsc => "release-asc",
+            Self::ReleaseDesc => "release-desc",
             Self::AddedDesc => "added-desc",
             Self::AddedAsc => "added-asc",
             Self::ModifiedDesc => "modified-desc",
@@ -109,6 +113,8 @@ impl CollectionSort {
     pub fn from_db(value: &str) -> Self {
         match value {
             "title-desc" => Self::TitleDesc,
+            "release-asc" => Self::ReleaseAsc,
+            "release-desc" => Self::ReleaseDesc,
             "added-desc" => Self::AddedDesc,
             "added-asc" => Self::AddedAsc,
             "modified-desc" => Self::ModifiedDesc,
@@ -496,6 +502,13 @@ pub struct MediaNode {
     /// Read-only collection projection; never persisted or used as a mutation identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_progress: Option<crate::card_progress::Summary>,
+    /// Derived child cover sources and earliest release date for series containers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub series_cover_node_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_release_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_subject_type: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmdb_binding: Option<crate::tmdb::Binding>,
     #[serde(default)]
@@ -870,6 +883,32 @@ pub struct AppSettings {
     pub auto_scan_on_startup: bool,
     #[serde(default)]
     pub all_resources_flattened: bool,
+    #[serde(default)]
+    pub series_cover_mode: SeriesCoverMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SeriesCoverMode {
+    #[default]
+    Collage,
+    First,
+}
+
+impl SeriesCoverMode {
+    pub fn as_db(self) -> &'static str {
+        match self {
+            Self::Collage => "COLLAGE",
+            Self::First => "FIRST",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "FIRST" => Self::First,
+            _ => Self::Collage,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -939,6 +978,10 @@ impl AppSettings {
 pub struct WindowSize {
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
 }
 
 fn default_language() -> String {

@@ -9,7 +9,7 @@ import { LoadingState } from "../components/LoadingState";
 import { PosterGrid } from "../components/PosterGrid";
 import { SelectionToolbar } from "../components/SelectionToolbar";
 import {CollectionFilters} from "../components/CollectionFilters";
-import { compareMediaNodes, nodeMatchesQuery, nodeDisplayTitle, naturalCompare, compareFileModifiedTimes } from "../lib/format";
+import { appendSeriesSuffix, compareMediaNodes, nodeMatchesQuery, nodeDisplayTitle, nodeReleaseDate, naturalCompare, compareFileModifiedTimes } from "../lib/format";
 import { allCollectionEntries, type BookCollectionEntry } from '../lib/bookCollection';
 import { MediaCard } from '../components/MediaCard';
 import { BookPosterCard } from '../components/BookPosterCard';
@@ -66,8 +66,8 @@ export function AllResourcesPage({ onOpenBookEntry,onRevealBook,mediaKind='ALL',
     : null;
   const entries = useMemo(() => {
     const query = filter.trim().toLocaleLowerCase();
-    const name=(entry:typeof sourceEntries[number])=>entry.node?nodeDisplayTitle(entry.node,language):entry.bookEntry?.name??'';
-    const stamp=(entry:typeof sourceEntries[number])=>sort.startsWith('added-')?entry.node?.createdAt??entry.bookEntry?.root.createdAt:sort.startsWith('watched-')?entry.node?.lastWatchedAt??entry.bookEntry?.group?.books.map(b=>b.progress?.lastReadAt??'').sort().at(-1):entry.node?.latestFileModifiedAt??entry.bookEntry?.group?.books.map(b=>b.modifiedAt).sort().at(-1);
+    const name=(entry:typeof sourceEntries[number])=>entry.node?nodeDisplayTitle(entry.node,language):entry.bookEntry?.group?.kind==='SERIES'?appendSeriesSuffix(entry.bookEntry.name,language):entry.bookEntry?.name??'';
+    const stamp=(entry:typeof sourceEntries[number])=>sort.startsWith('release-')?(entry.node?nodeReleaseDate(entry.node):null):sort.startsWith('added-')?entry.node?.createdAt??entry.bookEntry?.root.createdAt:sort.startsWith('watched-')?entry.node?.lastWatchedAt??entry.bookEntry?.group?.books.map(b=>b.progress?.lastReadAt??'').sort().at(-1):entry.node?.latestFileModifiedAt??entry.bookEntry?.group?.books.map(b=>b.modifiedAt).sort().at(-1);
     return [...sourceEntries]
       .filter(({node})=>!unboundOnly||isUnboundWork(node))
       .filter(({node,bookEntry})=>mediaKind==='ALL'||(bookEntry?.root.mediaKind??node?.mediaKind??'VIDEO')===mediaKind||node?.mediaKind==='VIDEO'&&(mediaKind==='ANIMATION'?node.binding?.providerSubjectType!==6:mediaKind==='LIVE_ACTION'&&node.binding?.providerSubjectType!==2))
@@ -114,7 +114,7 @@ export function AllResourcesPage({ onOpenBookEntry,onRevealBook,mediaKind='ALL',
       <div key={mediaKind} className="page-content collection-tab-panel" role="tabpanel" id={`${tabsId}-panel`} aria-labelledby={`${tabsId}-${mediaKind}`}>
         {editMode && <SelectionToolbar selectedCount={selectedNodeIds.size} visibleCount={nodes.length} busy={matchBusy} onSelectAll={() => onSelectAll(nodes.map((node) => node.id))} onClear={onClearSelection} onTags={onBatchTags} onFavorites={onBatchFavorites} onMore={onBatchMenu} onRematch={() => onMatch([...selectedNodeIds], true)} onExit={() => onEditMode(false)} />}
         {entries.length > 0 && <PosterGrid nodes={[]} viewMode={viewMode} onOpen={onOpenNode} onMenu={onMenu} onBangumi={onBangumi} onRetryCover={onRetryCover} coverRevision={coverRevision}>
-          {entries.map(({key,node,bookEntry})=>node?<MediaCard key={key} showModifiedTime={sort.startsWith('modified-')} node={node} viewMode={viewMode} onOpen={()=>bookEntry?onOpenBookEntry(bookEntry):onOpenNode(node)} onMenu={onMenu} onBangumi={onBangumi} onRetryCover={onRetryCover} coverRevision={coverRevision} editMode={editMode} selected={selectedNodeIds.has(node.id)} onSelect={onToggleSelection}/>:bookEntry?.group&&<BookPosterCard key={key} book={bookEntry.group.books[0]} books={bookEntry.group.books} title={bookEntry.name} count={bookEntry.group.books.length} series={bookEntry.group.kind==='SERIES'} root={bookEntry.root} viewMode={viewMode} revision={coverRevision} onOpen={()=>onOpenBookEntry(bookEntry)} onMenu={event=>{event.preventDefault();setBookMenu({x:Math.max(8,Math.min(event.clientX,window.innerWidth-245)),y:Math.max(8,Math.min(event.clientY,window.innerHeight-100)),book:bookEntry.group!.books[0]});}} editMode={editMode}/>)}
+          {entries.map(({key,node,bookEntry})=>node?<MediaCard key={key} showModifiedTime={sort.startsWith('modified-')} node={node} viewMode={viewMode} onOpen={()=>bookEntry?onOpenBookEntry(bookEntry):onOpenNode(node)} onMenu={onMenu} onBangumi={onBangumi} onRetryCover={onRetryCover} coverRevision={coverRevision} editMode={editMode} selected={selectedNodeIds.has(node.id)} onSelect={onToggleSelection}/>:bookEntry?.group&&<BookPosterCard key={key} book={bookEntry.group.books[0]} books={bookEntry.group.books} title={bookEntry.group.kind==='SERIES'?appendSeriesSuffix(bookEntry.name,language):bookEntry.name} count={bookEntry.group.books.length} series={bookEntry.group.kind==='SERIES'} root={bookEntry.root} viewMode={viewMode} revision={coverRevision} onOpen={()=>onOpenBookEntry(bookEntry)} onMenu={event=>{event.preventDefault();setBookMenu({x:Math.max(8,Math.min(event.clientX,window.innerWidth-245)),y:Math.max(8,Math.min(event.clientY,window.innerHeight-100)),book:bookEntry.group!.books[0]});}} editMode={editMode}/>)}
         </PosterGrid>}
         {entries.length === 0 && <EmptyState compact icon={hasActiveFilter ? "search" : "folder"} title={hasActiveFilter ? t("all.noMatch") : t("all.temporarilyEmpty")} description={hasActiveFilter ? t("all.noMatchDescription") : t("all.emptyScanDescription")} />}
         {bookMenu&&<BookContextMenu {...bookMenu} onClose={()=>setBookMenu(null)} onReveal={onRevealBook}/>}

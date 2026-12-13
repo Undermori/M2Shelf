@@ -146,6 +146,7 @@
 .settings-page .scan-changes { padding: 6px 0 2px; gap: 6px 14px; }
 .settings-page .scan-changes > .button { min-height: 28px; padding-inline: 10px; font-size: 12px; }
 
+.settings-page { font-family: var(--font-ui); font-size: var(--text-body); color: var(--text-normal); }
 .settings-page .settings-section-heading h2 { font-size: 15px; font-weight: 600; color: var(--text-strong); }
 .settings-page :is(
   .settings-root strong,
@@ -155,12 +156,18 @@
   .maintenance-grid strong,
   .poster-cache-progress-heading strong,
   .collection-backup-settings strong,
+  .collection-backup-settings h3,
   .about-brand strong
 ) { font-size: 14px; font-weight: 600; color: var(--text-strong); letter-spacing: 0; }
+.settings-page .collection-backup-settings h3 { margin: 0 0 6px; }
 .settings-page :is(
   .field-label > span,
+  .wb-settings-note-folders-head > span,
+  .settings-reading-skin-field > span,
   .extension-editor > span,
+  .extension-heading > label,
   .setting-form-row label > span,
+  .service-choice strong,
   .about-grid dd,
   .about-grid button
 ) { font-size: 14px; font-weight: 400; color: var(--text-normal); }
@@ -169,6 +176,10 @@
   .settings-root small,
   .settings-hidden-entry p,
   .switch-field small,
+  .field-hint,
+  .service-status,
+  .tmdb-diagnostics summary,
+  .service-credits summary,
   .maintenance-grid p,
   .maintenance-grid small,
   .poster-cache-progress-heading span,
@@ -181,6 +192,7 @@
   .library-scan-health small,
   .library-scan-health details p
 ) { font-size: 12px; font-weight: 400; color: var(--text-muted); letter-spacing: 0; line-height: 1.5; }
+.settings-page p.field-hint { margin: 0; }
 
 @media (max-width: 1100px) {
   .organize-issue { grid-template-columns: minmax(0, 1fr); gap: 0; }
@@ -284,9 +296,7 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
     .media-kind-tabs > button,
     .studio-switch > button,
     .nav-item > span,
-    .eyebrow,
-    .user-tag-pill,
-    .type-pill
+    .eyebrow
   ) {
     text-box: trim-both cap alphabetic;
   }

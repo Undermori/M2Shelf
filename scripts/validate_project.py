@@ -135,6 +135,7 @@ def check_migrations() -> None:
         "0036_tmdb_tv_series_scope.sql",
         "0037_screenshot_gallery.sql",
         "0038_workspace_files_and_mpv_shots.sql",
+        "0039_workbench_studio_v2.sql",
     ]
     if [path.name for path in migration_paths] != expected:
         fail(f"expected exactly migrations {expected}, got {[p.name for p in migration_paths]}")
@@ -166,7 +167,7 @@ def check_migrations() -> None:
                 "library_scan_health",
                 "comic_books", "comic_pages", "comic_reading_progress", "comic_bookmarks",
                 "screenshot_folders", "screenshot_images", "private_note_updates",
-                "workspace_folders", "mpv_playback_sessions",
+                "workspace_folders", "workspace_file_meta", "mpv_playback_sessions",
             }
             missing = required_tables - table_names(connection)
             if missing:
@@ -174,6 +175,7 @@ def check_migrations() -> None:
 
             required_columns = {
                 "workspace_folders": {"path", "alias", "note", "node_id", "book_id", "created_at"},
+                "workspace_file_meta": {"folder_id", "relative_path", "starred", "note", "tags", "updated_at"},
                 "mpv_playback_sessions": {"session_token", "node_id", "media_file_id", "started_at", "ended_at", "heartbeat_at", "screenshot_directory", "video_title"},
                 "library_roots": {"recognition_mode", "media_kind"},
                 "comic_books": {"node_id", "source_path", "source_kind", "page_count", "index_error", "revision"},
@@ -697,6 +699,9 @@ def check_source_safety() -> None:
         # User-selected bounded Markdown only; exact source exclusions, staging and
         # cleanup target are enforced below. This is not a general filesystem grant.
         "notes_export.rs",
+        # User-configured standalone Markdown notes folder only; strictly excludes
+        # library roots, screenshot/project folders, app data, cover cache and reparse points.
+        "free_notes.rs",
         # On-demand derivatives only. Dedicated root/ownership/budget guards below
         # constrain this exception; workbench source modules remain read-only.
         "workbench_cache.rs",
@@ -756,6 +761,27 @@ def check_source_safety() -> None:
         fail("Markdown export lacks bounded .md-only, protected-root exclusion or atomic staging guards")
     else:
         passed("Markdown export is bounded, source-excluding and atomically staged with exact temporary cleanup")
+
+    free_notes = production.get("free_notes.rs", "")
+    free_notes_guards = (
+        "const MAX_NOTE_BYTES: usize = 2 * 1024 * 1024",
+        'eq_ignore_ascii_case("md")',
+        "db.read_only_source_paths()?",
+        "roots.push(app_dir.to_path_buf())",
+        "cache::paths_overlap_checked(&canonical, &root)",
+        "plain(parent, true)",
+        "ensure_md_extension(",
+        '".m2shelf-freenote-{}.tmp"',
+        "uuid::Uuid::new_v4()",
+        ".create_new(true)",
+        "file.sync_all()",
+        "replace(&temporary, destination)",
+        "fs::remove_file(&temporary)",
+    )
+    if not free_notes or not all(token in free_notes for token in free_notes_guards):
+        fail("free_notes.rs lacks bounded .md-only, protected-root exclusion or atomic staging guards")
+    else:
+        passed("standalone folder notes strictly isolate read-only roots and use atomic .md writes")
 
     backup_source = production.get("collection_backup.rs", "")
     if not all(token in backup_source for token in (
@@ -1080,6 +1106,10 @@ def check_tauri_security_configuration() -> None:
         return
     permissions = capability.get("permissions", [])
     serialized = json.dumps(permissions)
+    if "core:window:allow-set-always-on-top" not in permissions or capability.get("windows") != ["main"]:
+        fail("session-only note pinning requires always-on-top permission scoped to main only")
+    else:
+        passed("always-on-top permission is scoped to the main window only")
     if "dialog:allow-open" not in serialized and "dialog:default" not in serialized:
         fail("main capability lacks dialog open permission")
     if "dialog:default" in serialized:
@@ -3086,10 +3116,10 @@ def check_ui_windows_interaction_contract() -> None:
             "is_maximized" in window_state,
             "is_fullscreen" in window_state,
             "monitor.work_area()" in window_state,
-            "MIN_WINDOW_WIDTH: u32 = 900" in window_state,
-            "MIN_WINDOW_HEIGHT: u32 = 640" in window_state,
-            main_window.get("minWidth") == 900,
-            main_window.get("minHeight") == 640,
+            "MIN_WINDOW_WIDTH: u32 = 560" in window_state,
+            "MIN_WINDOW_HEIGHT: u32 = 520" in window_state,
+            main_window.get("minWidth") == 560,
+            main_window.get("minHeight") == 520,
             app_settings_match is not None
             and "window" not in app_settings_match.group("body").lower(),
         )

@@ -77,10 +77,10 @@ body:has(.comic-reader:fullscreen) .window-titlebar {display:none;}
 .epub-chapter h1,.epub-chapter h2,.epub-chapter h3,.epub-chapter h4,.epub-chapter h5,.epub-chapter h6 {line-height:1.4;margin:1.4em 0 1em;color:inherit;}
 .epub-chapter h1,.epub-chapter h2 {text-align:center;}
 .epub-chapter blockquote {margin:1em 1.5em;line-height:1.8;}
-.epub-chapter pre {white-space:pre-wrap;}
+.epub-chapter pre {white-space:pre-wrap;overflow-wrap:anywhere;}
 .epub-chapter .epub-list-item {text-indent:0;margin-left:1.5em;}
 .epub-chapter .epub-list-item::before {content:'•';margin-right:.6em;}
-.epub-chapter.is-illustration {padding:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:transparent;}
+.epub-chapter.is-illustration {padding:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;background:transparent;}
 .epub-chapter.is-illustration img {object-fit:contain;max-height:calc(var(--reading-height) - 48px);width:auto;max-width:100%;margin:0 auto;}
 .reader-bg-black .epub-chapter {background:#0c0c0c;color:#ededed;}
 .reader-bg-gray .epub-chapter {background:#202124;color:#e7e7e7;}

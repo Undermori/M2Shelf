@@ -12,6 +12,7 @@ mod cover_selection;
 mod db;
 mod ebooks;
 mod episode_watch;
+mod free_notes;
 mod incremental;
 #[cfg(test)]
 mod incremental_tests;
@@ -27,11 +28,13 @@ mod notes;
 mod notes_export;
 mod organize;
 mod pdf_cover;
+mod pdf_fast;
 mod player;
 pub mod portable_update;
 mod poster_cache;
 mod poster_cache_db;
 mod poster_resource;
+mod psd_preview;
 #[cfg(test)]
 mod reader_extension_tests;
 #[cfg(test)]
@@ -50,8 +53,11 @@ mod tmdb;
 mod tmdb_credentials;
 pub mod update;
 mod video_presentation;
+mod video_preview;
 mod window_state;
 mod workbench_cache;
+mod workbench_clipboard;
+mod workbench_watcher;
 mod works;
 mod workspace_drag;
 mod workspace_files;
@@ -73,6 +79,7 @@ pub const DATABASE_URL: &str = "sqlite:morimediashelf.db";
 
 pub struct AppState {
     mpv_monitor: mpv_ipc::Monitor,
+    workbench_watcher: workbench_watcher::Watcher,
     database: Database,
     default_cover_cache_dir: PathBuf,
     scan_lifecycle: Mutex<()>,
@@ -196,6 +203,7 @@ pub fn run() {
             }
             app.manage(AppState {
                 mpv_monitor: mpv_ipc::Monitor::default(),
+                workbench_watcher: workbench_watcher::Watcher::default(),
                 database,
                 default_cover_cache_dir,
                 scan_lifecycle: Mutex::new(()),
@@ -279,6 +287,7 @@ pub fn run() {
             commands::locate_screenshot,
             commands::batch_update_screenshots,
             commands::update_screenshot,
+            commands::set_screenshot_starred,
             commands::read_screenshot_image,
             commands::reveal_screenshot,
             commands::auto_match_screenshots,
@@ -287,12 +296,43 @@ pub fn run() {
             commands::update_workspace_folder,
             commands::remove_workspace_folder,
             commands::list_workspace_entries,
+            commands::list_workspace_virtual,
+            commands::update_workspace_file_meta,
+            commands::batch_update_workspace_starred,
             commands::read_workspace_thumbnail,
+            commands::read_workspace_preview,
+            commands::inspect_workspace_file,
+            commands::read_workspace_text_preview,
+            commands::read_workspace_pdf_range,
+            commands::copy_workspace_image_to_clipboard,
             commands::open_workspace_file,
             commands::reveal_workspace_file,
             commands::workspace_file_path,
             commands::drag_workspace_file,
+            commands::drag_workspace_files,
             commands::drag_screenshots,
+            commands::copy_screenshot_to_clipboard,
+            commands::get_target_workbench_links,
+            commands::apply_workbench_cover,
+            commands::set_workbench_watch_active,
+            commands::get_free_notes_directory,
+            commands::set_free_notes_directory,
+            commands::open_free_notes_directory,
+            commands::list_free_notes,
+            commands::list_free_note_folders,
+            commands::add_free_note_folder,
+            commands::remove_free_note_folder,
+            commands::open_free_note_folder,
+            commands::delete_free_note_folder,
+            commands::read_free_note,
+            commands::create_free_note,
+            commands::create_free_note_folder,
+            commands::save_free_note,
+            commands::rename_free_note,
+            commands::delete_free_note,
+            commands::reveal_free_note,
+            commands::read_free_note_asset,
+            commands::read_external_markdown_file,
             commands::collection_statuses,
             commands::set_collection_status,
             commands::export_collection_backup,
@@ -388,6 +428,9 @@ pub fn run() {
             WindowEvent::Resized(physical_size) => {
                 remember_main_window_size(app, physical_size, None);
             }
+            WindowEvent::Moved(_) => {
+                remember_current_main_window_size(app);
+            }
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
                 new_inner_size,
@@ -406,6 +449,7 @@ pub fn run() {
             // small application-settings write, and never wait for or resume background work.
             commands::cancel_scan_on_exit(app);
             let state = app.state::<AppState>();
+            state.workbench_watcher.stop();
             if !state.update_exit_in_progress.load(Ordering::Acquire) {
                 if let Some(size) = state.window_size.get() {
                     if let Err(error) = state.database.save_window_size(size) {

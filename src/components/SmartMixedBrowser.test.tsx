@@ -26,13 +26,13 @@ it('animates category and group drill-in, retains card instances during filterin
  const stage=()=>view.container.querySelector('.nav-stage-surface')!;
  await screen.findByRole('button',{name:'Category'});expect(stage().getAttribute('data-nav-active')).toBe('false');
  fireEvent.click(screen.getByRole('button',{name:'Category'}));expect(stage().getAttribute('data-nav-direction')).toBe('forward');expect(stage().getAttribute('data-nav-cycle')).toBe('a');
- const series=screen.getByRole('button',{name:'Series'}),categoryState=window.history.state;
+ const series=screen.getByRole('button',{name:'Series系列'}),categoryState=window.history.state;
  view.rerender(<I18nProvider><div className="content-scroll"><SmartMixedBrowser {...props} filter="Ser" sort="title-desc"/></div></I18nProvider>);
- expect(screen.getByRole('button',{name:'Series'})).toBe(series);expect(stage().getAttribute('data-nav-cycle')).toBe('a');
+ expect(screen.getByRole('button',{name:'Series系列'})).toBe(series);expect(stage().getAttribute('data-nav-cycle')).toBe('a');
  fireEvent.click(series);expect(screen.getByRole('heading',{name:'Series detail'})).toBeTruthy();expect(stage().getAttribute('data-nav-direction')).toBe('forward');expect(stage().getAttribute('data-nav-cycle')).toBe('b');
  const groupState=window.history.state;
  await act(async()=>{window.history.replaceState({...categoryState,smartMixed:{...categoryState.smartMixed,scrollTop:86}},'');window.dispatchEvent(new PopStateEvent('popstate',{state:window.history.state}));});
- expect(screen.getByRole('button',{name:'Series'})).toBeTruthy();expect(stage().getAttribute('data-nav-direction')).toBe('backward');expect(view.container.querySelector('.content-scroll')?.scrollTop).toBe(86);
+ expect(screen.getByRole('button',{name:'Series系列'})).toBeTruthy();expect(stage().getAttribute('data-nav-direction')).toBe('backward');expect(view.container.querySelector('.content-scroll')?.scrollTop).toBe(86);
  await act(async()=>{window.history.replaceState(groupState,'');window.dispatchEvent(new PopStateEvent('popstate',{state:groupState}));});
  expect(screen.getByRole('heading',{name:'Series detail'})).toBeTruthy();expect(stage().getAttribute('data-nav-direction')).toBe('forward');
 });

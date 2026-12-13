@@ -368,7 +368,7 @@ describe("startup refresh and work browsing", () => {
     mocks.api.listRoots.mockResolvedValue([bookRoot]);mocks.api.getBookCatalogue.mockResolvedValue(logical);
     mocks.api.allResources.mockResolvedValue({nodes:[],works:[],comicNodes:[],totalCount:1,bookLibraries:[{root:bookRoot,catalogue:logical}]});
     mocks.api.browse.mockResolvedValue({root:bookRoot,nodes:[],mediaFiles:[],comicBooks:[],resourceFiles:[],breadcrumbs:[]});
-    mount();fireEvent.click((await screen.findByText('The series')).closest('button')!);
+    mount();fireEvent.click((await screen.findByText('The series系列')).closest('button')!);
     await screen.findByText('Volume 1.epub',{selector:'.file-name strong'});await screen.findByText('Volume 2.epub',{selector:'.file-name strong'});
     expect(mocks.api.nodeDetail).not.toHaveBeenCalled();
     expect(window.history.state.smartMixed.destination.group).toBe('series-1');
@@ -376,17 +376,35 @@ describe("startup refresh and work browsing", () => {
     await waitFor(()=>expect(document.querySelector('.all-resources-page')).toBeTruthy());
     expect(document.querySelectorAll('.media-card')).toHaveLength(1);
   });
-  it('uses one real menu bar for existing view and navigation callbacks',async()=>{
+  it('uses one real four-column menu bar for view, navigation, workbench, shortcuts and settings',async()=>{
     settings.autoScanOnStartup=false;mount();await screen.findByText('Example Work');
     expect(document.querySelectorAll('.window-titlebar')).toHaveLength(1);
     expect(screen.getAllByRole('menubar')).toHaveLength(1);
-    fireEvent.click(screen.getByRole('menuitem',{name:'显示'}));
+    expect(screen.getAllByRole('menuitem').map(el=>el.textContent)).toEqual(['文件','查看','转至','帮助']);
+
+    fireEvent.click(screen.getByRole('menuitem',{name:'查看'}));
     fireEvent.click(screen.getByRole('menuitemcheckbox',{name:'列表'}));
-    fireEvent.click(screen.getByRole('menuitem',{name:'显示'}));
+    fireEvent.click(screen.getByRole('menuitem',{name:'查看'}));
     expect(screen.getByRole('menuitemcheckbox',{name:'列表'}).getAttribute('aria-checked')).toBe('true');
     fireEvent.keyDown(screen.getByRole('menuitemcheckbox',{name:'列表'}),{key:'Escape'});
     expect(screen.queryByRole('menu')).toBeNull();
-    fireEvent.click(screen.getByRole('menuitem',{name:'转至'}));fireEvent.click(screen.getByRole('menuitem',{name:'设置'}));
+
+    fireEvent.click(screen.getByRole('menuitem',{name:'转至'}));
+    fireEvent.click(screen.getByRole('menuitem',{name:'工作台'}));
+    await screen.findByRole('tab',{name:'笔记'});
+    fireEvent.click(screen.getByRole('tab',{name:'截图画廊'}));
+    await waitFor(()=>expect(document.querySelector('.studio-panel:not([hidden]) .studio-search input')).toBeTruthy());
+    fireEvent.keyDown(window,{key:'f',ctrlKey:true});
+    expect(document.activeElement).toBe(document.querySelector('.studio-panel:not([hidden]) .studio-search input'));
+    expect(document.querySelector('.search-page')).toBeNull();
+
+    fireEvent.keyDown(window,{key:',',ctrlKey:true});
+    await screen.findByText('关于');expect(document.querySelector('.settings-page')).toBeTruthy();
+
+    fireEvent.keyDown(window,{key:'F',ctrlKey:true,shiftKey:true});
+    await waitFor(()=>expect(document.querySelector('.search-page')).toBeTruthy());
+
+    fireEvent.click(screen.getByRole('menuitem',{name:'文件'}));fireEvent.click(screen.getByRole('menuitem',{name:'设置'}));
     await screen.findByText('关于');expect(document.querySelector('.settings-page')).toBeTruthy();
     fireEvent.click(screen.getByRole('menuitem',{name:'帮助'}));fireEvent.click(screen.getByRole('menuitem',{name:'关于 M²Shelf'}));
     await waitFor(()=>expect(Element.prototype.scrollIntoView).toHaveBeenCalled());
@@ -1132,7 +1150,7 @@ it("does not let a late bootstrap index overwrite preferences edited while it wa
   fireEvent.click(toggle);await waitFor(()=>expect(settings.allResourcesFlattened).toBe(false));
   await act(async()=>finish(catalogue));
   fireEvent.click(screen.getByRole('button',{name:'全部资源'}));
-  await screen.findByText('Archive');expect(screen.queryByText('Example Work')).toBeNull();
+  await screen.findByText('Archive系列');expect(screen.queryByText('Example Work')).toBeNull();
 });
 
 it("preserves the selected CDs tab and prior detail state when returning from a child folder", async () => {
@@ -1151,7 +1169,7 @@ it("preserves the selected CDs tab and prior detail state when returning from a 
   await screen.findByText("OST Album");
   expect(mocks.api.nodeDetail).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByText("OST Album",{selector:"strong"}).closest("button")!);
-  await screen.findByRole("heading",{name:"OST Album"});
+  await screen.findByRole("heading",{name:"OST Album系列"});
   expect(mocks.api.nodeDetail).toHaveBeenCalledTimes(2);
   fireEvent.click(screen.getByRole("button",{name:/^返回$/}));
   await waitFor(()=>expect(screen.getByRole("tab",{name:"CDs 2"}).getAttribute("aria-selected")).toBe("true"));
@@ -1178,7 +1196,7 @@ it("preserves the selected SPs tab and navigation direction and prior detail sta
   expect(document.querySelector(".nav-stage-surface")?.getAttribute("data-nav-cycle")).toBe(beforeTabCycle);
   expect(mocks.api.nodeDetail).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByText("Menu scans",{selector:"strong"}).closest("button")!);
-  await screen.findByRole("heading",{name:"Menu scans"});
+  await screen.findByRole("heading",{name:"Menu scans系列"});
   expect(mocks.api.nodeDetail).toHaveBeenCalledTimes(2);
   fireEvent.click(screen.getByRole("button",{name:/^返回$/}));
   await waitFor(()=>expect(screen.getByRole("tab",{name:"SPs 2"}).getAttribute("aria-selected")).toBe("true"));

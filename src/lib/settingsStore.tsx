@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, useSyncExternalStore, type ReactNode } from "react";
-import type { AppSettings } from "../types/media";
+import type { AppSettings, SeriesCoverMode } from "../types/media";
 import { api } from "./api";
 import { errorMessage } from "./format";
 
@@ -105,6 +105,9 @@ export class SettingsStore {
 }
 
 const SettingsContext = createContext<SettingsStore | null>(null);
+const fallbackSettingsSnapshot: SettingsSnapshot = { settings: null, saving: false, savedSequence: 0, failure: null };
+const emptySettingsSubscribe = () => () => {};
+const getFallbackSettingsSnapshot = () => fallbackSettingsSnapshot;
 export function AppSettingsProvider({ children, store: supplied }: { children: ReactNode; store?: SettingsStore }) {
   const [store] = useState(() => supplied ?? new SettingsStore());
   return <SettingsContext.Provider value={store}>{children}</SettingsContext.Provider>;
@@ -114,4 +117,12 @@ export function useAppSettings() {
   if (!store) throw new Error("AppSettingsProvider is required");
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
   return { ...snapshot, load: store.load, change: store.change, save: store.save, flush:store.flush };
+}
+export function useSeriesCoverMode(): SeriesCoverMode {
+  const store = useContext(SettingsContext);
+  const snapshot = useSyncExternalStore(
+    store ? store.subscribe : emptySettingsSubscribe,
+    store ? store.getSnapshot : getFallbackSettingsSnapshot,
+  );
+  return snapshot.settings?.seriesCoverMode ?? "COLLAGE";
 }

@@ -8,8 +8,43 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        LazyLock, Mutex,
+    },
 };
+
+const PDF_HANDLE_POOL_CAPACITY: usize = 4;
+
+#[derive(Clone, PartialEq, Eq)]
+struct PdfPoolKey {
+    book_id: i64,
+    source: PathBuf,
+    root: PathBuf,
+    size: u64,
+    stamp: String,
+    epoch: u64,
+}
+
+static PDF_HANDLE_POOL: LazyLock<Mutex<Vec<(PdfPoolKey, File)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn take_pooled_pdf_file(key: &PdfPoolKey) -> Option<File> {
+    let mut guard = PDF_HANDLE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = guard.iter().position(|(k, _)| k == key)?;
+    Some(guard.remove(pos).1)
+}
+
+fn put_pooled_pdf_file(key: PdfPoolKey, file: File) {
+    let mut guard = PDF_HANDLE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.iter().any(|(k, _)| k == &key) {
+        return;
+    }
+    while guard.len() >= PDF_HANDLE_POOL_CAPACITY {
+        guard.remove(0);
+    }
+    guard.push((key, file));
+}
 
 static ACTIVE_READS: AtomicUsize = AtomicUsize::new(0);
 struct ReadPermit;
@@ -39,10 +74,8 @@ fn validate_book(
     if !valid {
         return Err("COMIC_BOOK_NOT_FOUND".into());
     }
-    let book = comics::books(connection, node_id)?
-        .into_iter()
-        .find(|b| b.id == id)
-        .ok_or_else(|| "COMIC_BOOK_NOT_FOUND".to_string())?;
+    let book =
+        comics::book_by_id(connection, id)?.ok_or_else(|| "COMIC_BOOK_NOT_FOUND".to_string())?;
     if let Some(error) = &book.index_error {
         return Err(error.clone());
     }
@@ -218,6 +251,31 @@ pub fn reveal(database: &Database, id: i64) -> AppResult<()> {
     }
     crate::player::reveal(&resolved)
 }
+fn merge_navigation_titles(
+    navigation: &[crate::comics::BookNavigation],
+    page_index: i64,
+) -> Option<String> {
+    let mut titles = Vec::new();
+    for item in navigation
+        .iter()
+        .filter(|n| n.page_index == page_index && n.fragment.is_none())
+    {
+        let title = item.title.trim();
+        if !title.is_empty() && !titles.iter().any(|existing: &String| existing == title) {
+            titles.push(title.to_string());
+        }
+    }
+    if titles.is_empty() {
+        if let Some(item) = navigation.iter().find(|n| n.page_index == page_index) {
+            let title = item.title.trim();
+            if !title.is_empty() {
+                titles.push(title.to_string());
+            }
+        }
+    }
+    (!titles.is_empty()).then(|| titles.join(" · "))
+}
+
 pub fn open(database: &Database, id: i64) -> AppResult<ComicOpenResult> {
     let resource = database.read_snapshot(|c| {
         c.query_row(
@@ -242,7 +300,10 @@ pub fn open(database: &Database, id: i64) -> AppResult<ComicOpenResult> {
             if after.len()!=size||comics::modified(&after)!=stamp{return Err("COMIC_PAGE_CHANGED".into());}
             navigation.into_iter().filter_map(|(locator,title,fragment)|indexed.iter().find(|(_,path)|*path==locator).map(|(page,_)|crate::comics::BookNavigation{page_index:page.page_index,title,fragment})).collect::<Vec<_>>()
         } else {Vec::new()};
-        let pages=indexed.into_iter().map(|(mut page,_)|{if let Some(item)=navigation.iter().find(|n|n.page_index==page.page_index){page.page_name=item.title.clone();}page}).collect();
+        let pages=indexed.into_iter().map(|(mut page,_)|{
+            if let Some(merged)=merge_navigation_titles(&navigation,page.page_index){page.page_name=merged;}
+            page
+        }).collect();
         let mut positions=c.prepare("SELECT page_index,text_block_index,text_character_offset FROM comic_bookmarks WHERE comic_book_id=?1 AND text_block_index IS NOT NULL").map_err(|e|e.to_string())?;
         let bookmark_positions=positions.query_map([id],|r|Ok((r.get(0)?,crate::comics::TextPosition{block_index:r.get(1)?,character_offset:r.get(2)?}))).map_err(|e|e.to_string())?.collect::<Result<std::collections::BTreeMap<_,_>,_>>().map_err(|e|e.to_string())?;
         Ok(ComicOpenResult{book,pages,bookmarks:bookmarks_conn(c,id)?,bookmark_positions,navigation})
@@ -498,11 +559,14 @@ pub(crate) fn image_mime(bytes: &[u8]) -> AppResult<&'static str> {
     }
 }
 
+pub(crate) const MAX_READER_IMAGE_DIMENSION: u32 = 65_535;
+pub(crate) const MAX_READER_IMAGE_PIXELS: u64 = 80_000_000;
+
 pub(crate) fn image_dimensions(bytes: &[u8]) -> AppResult<(u32, u32)> {
     let bad = || "COMIC_IMAGE_INVALID".to_string();
     let (width, height) = match image_mime(bytes)? {
         "image/jpeg" | "image/png" | "image/webp" => {
-            return crate::cache::cover_payload_dimensions(bytes).map_err(|_| bad());
+            crate::cache::raw_image_dimensions(bytes).map_err(|_| bad())?
         }
         "image/gif" => (
             u32::from(u16::from_le_bytes([bytes[6], bytes[7]])),
@@ -522,13 +586,17 @@ pub(crate) fn image_dimensions(bytes: &[u8]) -> AppResult<(u32, u32)> {
     };
     if width == 0
         || height == 0
-        || width > 32768
-        || height > 32768
-        || u64::from(width) * u64::from(height) > 40_000_000
+        || width > MAX_READER_IMAGE_DIMENSION
+        || height > MAX_READER_IMAGE_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_READER_IMAGE_PIXELS
     {
         return Err("COMIC_PAGE_LIMIT".into());
     }
     Ok((width, height))
+}
+
+pub(crate) fn sniff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    image_dimensions(bytes).ok()
 }
 
 pub fn read_document(
@@ -584,7 +652,7 @@ pub fn read_pdf_range(
     expected: &str,
 ) -> AppResult<Vec<u8>> {
     let _permit = ReadPermit::acquire()?;
-    database.read_snapshot(|c| {
+    let (source, size, stamp, root) = database.read_snapshot(|c| {
         let (book, source, _, size, stamp, root) = validate_book(c, id)?;
         if book.revision != expected || book.document_format.as_deref() != Some("PDF") {
             return Err("COMIC_PAGE_CHANGED".into());
@@ -596,19 +664,41 @@ pub fn read_pdf_range(
         {
             return Err("COMIC_PAGE_LIMIT".into());
         }
-        let root = fs::canonicalize(root).map_err(|_| "COMIC_READ_FAILED")?;
-        let mut file = checked_file(&source, &root, size, &stamp)?;
-        file.seek(SeekFrom::Start(begin))
-            .map_err(|_| "COMIC_READ_FAILED")?;
-        let mut bytes = vec![0; (end - begin) as usize];
-        file.read_exact(&mut bytes)
-            .map_err(|_| "COMIC_READ_FAILED")?;
-        let after = file.metadata().map_err(|_| "COMIC_READ_FAILED")?;
-        if after.len() != size || comics::modified(&after) != stamp {
-            return Err("COMIC_PAGE_CHANGED".into());
+        Ok((source, size, stamp, root))
+    })?;
+    let pool_key = PdfPoolKey {
+        book_id: id,
+        source: source.clone(),
+        root: root.clone(),
+        size,
+        stamp: stamp.clone(),
+        epoch: crate::pdf_cover::epoch(),
+    };
+    let mut file = match take_pooled_pdf_file(&pool_key) {
+        Some(existing) => {
+            let meta = existing.metadata().map_err(|_| "COMIC_READ_FAILED")?;
+            if meta.is_file() && meta.len() == size && comics::modified(&meta) == stamp {
+                existing
+            } else {
+                return Err("COMIC_PAGE_CHANGED".into());
+            }
         }
-        Ok(bytes)
-    })
+        None => {
+            let canonical_root = fs::canonicalize(&root).map_err(|_| "COMIC_READ_FAILED")?;
+            checked_file(&source, &canonical_root, size, &stamp)?
+        }
+    };
+    file.seek(SeekFrom::Start(begin))
+        .map_err(|_| "COMIC_READ_FAILED")?;
+    let mut bytes = vec![0; (end - begin) as usize];
+    file.read_exact(&mut bytes)
+        .map_err(|_| "COMIC_READ_FAILED")?;
+    let after = file.metadata().map_err(|_| "COMIC_READ_FAILED")?;
+    if !after.is_file() || after.len() != size || comics::modified(&after) != stamp {
+        return Err("COMIC_PAGE_CHANGED".into());
+    }
+    put_pooled_pdf_file(pool_key, file);
+    Ok(bytes)
 }
 fn avif_dimensions(bytes: &[u8], depth: u8) -> AppResult<Option<(u32, u32)>> {
     if depth > 5 {
@@ -832,5 +922,147 @@ mod tests {
         })();
         assert!(result.is_err());
         assert_eq!(ACTIVE_READS.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn image_dimensions_accept_tall_webtoon_strip_and_reject_excessive_pixels() {
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 13, b'I', b'H', b'D',
+            b'R', 0, 0, 0, 0, 0, 0, 0, 0, 8, 2, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        png[16..20].copy_from_slice(&1200_u32.to_be_bytes());
+        png[20..24].copy_from_slice(&28_000_u32.to_be_bytes());
+        assert_eq!(image_dimensions(&png).unwrap(), (1200, 28_000));
+
+        png[16..20].copy_from_slice(&4000_u32.to_be_bytes());
+        png[20..24].copy_from_slice(&25_000_u32.to_be_bytes());
+        assert_eq!(image_dimensions(&png).unwrap_err(), "COMIC_PAGE_LIMIT");
+    }
+
+    #[test]
+    fn nested_navigation_titles_merge_volume_and_chapter_without_duplicates() {
+        use crate::comics::BookNavigation;
+        let nav = vec![
+            BookNavigation {
+                page_index: 2,
+                title: "蓝溪镇.1".into(),
+                fragment: None,
+            },
+            BookNavigation {
+                page_index: 2,
+                title: "〇〇 序章".into(),
+                fragment: None,
+            },
+            BookNavigation {
+                page_index: 2,
+                title: "〇〇 序章".into(),
+                fragment: Some("part".into()),
+            },
+            BookNavigation {
+                page_index: 3,
+                title: "〇一 清凝".into(),
+                fragment: None,
+            },
+        ];
+        assert_eq!(
+            merge_navigation_titles(&nav, 2).as_deref(),
+            Some("蓝溪镇.1 · 〇〇 序章")
+        );
+        assert_eq!(
+            merge_navigation_titles(&nav, 3).as_deref(),
+            Some("〇一 清凝")
+        );
+        assert_eq!(merge_navigation_titles(&nav, 9), None);
+    }
+
+    #[test]
+    fn pooled_pdf_range_reuses_handle_and_rejects_modified_source() {
+        use lopdf::dictionary;
+        use std::sync::{atomic::AtomicBool, Arc, Mutex};
+        let temp = tempfile::tempdir().unwrap();
+        let root_dir = temp.path().join("PdfRoot");
+        fs::create_dir(&root_dir).unwrap();
+        let pdf_path = root_dir.join("sample.pdf");
+
+        let mut doc = lopdf::Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(&pdf_path).unwrap();
+
+        let db = Database::new(temp.path().join("db.sqlite"));
+        db.migrate().unwrap();
+        let root = db
+            .add_root_with_kind(
+                &root_dir,
+                None,
+                crate::models::LibraryMediaKind::Comic,
+                crate::models::LibraryRecognitionMode::VideoFile,
+            )
+            .unwrap();
+        let progress: crate::models::ScanProgress = serde_json::from_value(serde_json::json!({
+            "scanId": "pdf-pool-test",
+            "rootId": root.id,
+            "currentPath": "",
+            "foldersScanned": 0,
+            "videosFound": 0,
+            "status": "RUNNING",
+            "errors": 0,
+            "message": null
+        }))
+        .unwrap();
+        let control = crate::scanner::ScanControl {
+            unchanged_directories: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            scan_id: "pdf-pool-test".into(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Mutex::new(progress)),
+        };
+        crate::scanner::run_scan(
+            None,
+            &db,
+            vec![crate::scanner::ScanTarget {
+                root: root.clone(),
+                path: root_dir.clone(),
+                parent_node_id: None,
+            }],
+            &control,
+            &["mp4".into()],
+        );
+        let conn = db.connect().unwrap();
+        let book_id: i64 = conn
+            .query_row("SELECT id FROM comic_books LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let book = comics::book_by_id(&conn, book_id).unwrap().unwrap();
+        drop(conn);
+
+        let chunk1 = read_pdf_range(&db, book.id, 0, 8, &book.revision).unwrap();
+        let chunk2 = read_pdf_range(&db, book.id, 0, 8, &book.revision).unwrap();
+        assert_eq!(chunk1, b"%PDF-1.4");
+        assert_eq!(chunk2, b"%PDF-1.4");
+
+        // Modifying the underlying file size must invalidate any pooled handle immediately.
+        let mut append = fs::OpenOptions::new().append(true).open(&pdf_path).unwrap();
+        std::io::Write::write_all(&mut append, b"\n%changed\n").unwrap();
+        drop(append);
+        assert_eq!(
+            read_pdf_range(&db, book.id, 0, 8, &book.revision).unwrap_err(),
+            "COMIC_PAGE_CHANGED"
+        );
     }
 }
