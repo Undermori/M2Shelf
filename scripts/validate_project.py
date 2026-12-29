@@ -136,6 +136,7 @@ def check_migrations() -> None:
         "0037_screenshot_gallery.sql",
         "0038_workspace_files_and_mpv_shots.sql",
         "0039_workbench_studio_v2.sql",
+        "0040_reader_highlights_and_playback_resume.sql",
     ]
     if [path.name for path in migration_paths] != expected:
         fail(f"expected exactly migrations {expected}, got {[p.name for p in migration_paths]}")
@@ -168,6 +169,7 @@ def check_migrations() -> None:
                 "comic_books", "comic_pages", "comic_reading_progress", "comic_bookmarks",
                 "screenshot_folders", "screenshot_images", "private_note_updates",
                 "workspace_folders", "workspace_file_meta", "mpv_playback_sessions",
+                "book_highlights", "media_playback_positions",
             }
             missing = required_tables - table_names(connection)
             if missing:

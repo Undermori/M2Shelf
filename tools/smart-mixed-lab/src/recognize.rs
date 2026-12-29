@@ -32,7 +32,7 @@ fn supported_file(entry: &Entry) -> bool {
         (suffix.as_deref(), entry.format),
         (Some("pdf"), Some(Format::Pdf))
             | (Some("epub"), Some(Format::Epub))
-            | (Some("cbz"), Some(Format::Cbz))
+            | (Some("cbz" | "cb7"), Some(Format::Cbz))
             | (Some("txt"), Some(Format::Txt))
             | (Some("mobi"), Some(Format::Mobi))
             | (Some("azw3"), Some(Format::Azw3))

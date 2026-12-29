@@ -11,7 +11,9 @@ import {CoverButton} from '../components/CoverSelector';
 import {useBookFind} from '../hooks/useBookFind';
 import type {SearchSection} from '../lib/bookFind';
 import {ReaderFindBar} from '../components/ReaderFindBar';
-import {PrivateNote} from '../components/PrivateNote';
+import {PrivateNote, appendToPrivateNote} from '../components/PrivateNote';
+import {notifyToast} from '../lib/toast';
+import type {BookHighlight, HighlightColor} from '../types/comic';
 import {ReaderShell,ReaderHeader,ReaderFooter} from '../components/ReaderShell';
 import {TextReaderControls} from '../components/TextReaderControls';
 import {ReadingSkinPicker} from '../components/ReadingSkinPicker';
@@ -26,9 +28,10 @@ import {captureTextPosition,positionRect,friendlyChapterTitle} from '../lib/text
 import {api} from '../lib/api';
 import {errorMessage} from '../lib/format';
 import {useI18n, type MessageKey} from '../lib/i18n';
-import {loadPdfReaderSkin, PDF_READER_SKIN_ORDER, READING_SKIN_CHANGE_EVENT, readingSkinCssVars, savePdfReaderSkin, TEXT_READER_THEME_ORDER, type PdfReaderSkinId} from '../lib/readingSkins';
+import {loadPdfPageColorAdapt, loadPdfReaderSkin, PDF_READER_SKIN_ORDER, READING_SKIN_CHANGE_EVENT, readingSkinCssVars, savePdfPageColorAdapt, savePdfReaderSkin, TEXT_READER_THEME_ORDER, type PdfReaderSkinId} from '../lib/readingSkins';
 import {workbenchV2Copy} from '../lib/workbenchV2Copy';
 import {Icon} from '../components/Icon';
+import {useReaderPointerNav} from '../hooks/useReaderPointerNav';
 import type {ReaderMenuActions} from '../types/readerMenu';
 type Block=EpubBlock;
 interface PdfOutlineEntry {title:string;pageIndex:number;depth:number}
@@ -62,9 +65,9 @@ export function DocumentReaderPage({opened,initialPage,onBack,onProgress,onMenuA
  const [zoom,setZoom]=useState(preferences?.zoom??1);const [fit,setFit]=useState<'PAGE'|'WIDTH'|'NATIVE'>(preferences?.fit??'PAGE');
  const [pdfMode,setPdfMode]=useState<PdfReadingMode>(preferences?.comicSettings?.mode??'PAGED');
  const userChosePdfMode=useRef(Boolean(preferences?.comicSettings?.mode));
- const [panel,setPanel]=useState<'SKIN'|'NOTE'|'SETTINGS'|null>(null);const [background,setBackground]=useState(preferences?.background??'GRAY');const [pdfSkin,setPdfSkin]=useState<PdfReaderSkinId>(()=>preferences?.pdfSkin??loadPdfReaderSkin());const changePdfSkin=(next:PdfReaderSkinId)=>{setPdfSkin(next);savePdfReaderSkin(next);};
+ const [panel,setPanel]=useState<'SKIN'|'NOTE'|'SETTINGS'|null>(null);const [background,setBackground]=useState(preferences?.background??'GRAY');const [pdfSkin,setPdfSkin]=useState<PdfReaderSkinId>(()=>preferences?.pdfSkin??loadPdfReaderSkin());const [pdfPageAdapt,setPdfPageAdapt]=useState<boolean>(()=>loadPdfPageColorAdapt());const changePdfSkin=(next:PdfReaderSkinId)=>{setPdfSkin(next);savePdfReaderSkin(next);};const changePdfPageAdapt=(next:boolean)=>{setPdfPageAdapt(next);savePdfPageColorAdapt(next);};
  const skinPanelRef=useRef<HTMLElement>(null),skinTriggerRef=useRef<HTMLButtonElement>(null);
- useEffect(()=>{const sync=()=>setPdfSkin(loadPdfReaderSkin());window.addEventListener(READING_SKIN_CHANGE_EVENT,sync);return()=>window.removeEventListener(READING_SKIN_CHANGE_EVENT,sync);},[]);
+ useEffect(()=>{const sync=()=>{setPdfSkin(loadPdfReaderSkin());setPdfPageAdapt(loadPdfPageColorAdapt());};window.addEventListener(READING_SKIN_CHANGE_EVENT,sync);return()=>window.removeEventListener(READING_SKIN_CHANGE_EVENT,sync);},[]);
  useEffect(()=>{if(panel!=='SKIN')return;const close=(event:PointerEvent)=>{const target=event.target as Node|null;if(!skinPanelRef.current?.contains(target)&&!skinTriggerRef.current?.contains(target))setPanel(null);};document.addEventListener('pointerdown',close);return()=>document.removeEventListener('pointerdown',close);},[panel]);
  const [error,setError]=useState('');const [exitFailed,setExitFailed]=useState(false);const [readyPage,setReadyPage]=useState<number|null>(null);const [pdfReady,setPdfReady]=useState(false);
  const [pdfSizes,setPdfSizes]=useState<Record<number,PdfNaturalSize>>({});
@@ -87,6 +90,167 @@ export function DocumentReaderPage({opened,initialPage,onBack,onProgress,onMenuA
  const bookmarkPositions=useRef({...opened.bookmarkPositions});
  const onImageLayout=useCallback(()=>setImageLayout(value=>value+1),[]);
  const [blocks,setBlocks]=useState<Block[]>([]);const [bookmarks,setBookmarks]=useState(opened.bookmarks);const [bookmarkBusy,setBookmarkBusy]=useState(false);
+ const [highlights,setHighlights]=useState<BookHighlight[]>([]);
+ const [selectionDraft,setSelectionDraft]=useState<{text:string;pageIndex:number;blockIndex:number;startOffset:number;endOffset:number;x:number;y:number}|null>(null);
+ const [activeHighlight,setActiveHighlight]=useState<{highlight:BookHighlight;x:number;y:number}|null>(null);
+ const [noteUndo,setNoteUndo]=useState<{undo:()=>void}|null>(null);
+ const noteUndoTimer=useRef<number|null>(null);
+ useEffect(()=>()=>{if(noteUndoTimer.current!==null)window.clearTimeout(noteUndoTimer.current);},[]);
+ useEffect(()=>{setSelectionDraft(null);setActiveHighlight(null);},[page]);
+ useEffect(()=>{
+  if(!selectionDraft&&!activeHighlight)return;
+  const onKey=(e:KeyboardEvent)=>{if(e.key==='Escape'){setSelectionDraft(null);setActiveHighlight(null);}};
+  window.addEventListener('keydown',onKey);
+  return()=>window.removeEventListener('keydown',onKey);
+ },[selectionDraft,activeHighlight]);
+ useEffect(()=>{
+  let active=true;
+  if(typeof api.listBookHighlights!=='function'){setHighlights([]);return;}
+  void api.listBookHighlights(book.id).then(rows=>{if(active&&Array.isArray(rows))setHighlights(rows);}).catch(()=>undefined);
+  return()=>{active=false;};
+ },[book.id,book.revision]);
+ const captureSelection=useCallback(()=>{
+  const vp=viewport.current;
+  if(!vp||typeof window==='undefined'||typeof window.getSelection!=='function')return;
+  const sel=window.getSelection();
+  if(!sel||sel.isCollapsed||sel.rangeCount===0){setSelectionDraft(null);return;}
+  const text=sel.toString().trim().replace(/\s+/g,' ');
+  if(!text||text.length>4000){setSelectionDraft(null);return;}
+  const range=sel.getRangeAt(0);
+  if(!vp.contains(range.commonAncestorContainer)){setSelectionDraft(null);return;}
+  const rect=range.getBoundingClientRect();
+  const anchorEl=range.startContainer instanceof Element?range.startContainer:range.startContainer.parentElement;
+  let pageIndex=page;
+  let blockIndex=0;
+  let startOffset=0;
+  let endOffset=text.length;
+  if(epub){
+   const blockEl=anchorEl?.closest<HTMLElement>('[data-book-block]');
+   if(blockEl){
+    blockIndex=Number(blockEl.dataset.bookBlock??0)||0;
+    const pre=document.createRange();
+    pre.selectNodeContents(blockEl);
+    pre.setEnd(range.startContainer,range.startOffset);
+    startOffset=pre.toString().length;
+    endOffset=startOffset+sel.toString().length;
+   }
+  }else{
+   const pdfPageEl=anchorEl?.closest<HTMLElement>('[data-pdf-text-page]');
+   if(pdfPageEl){
+    const idx=Number(pdfPageEl.dataset.pdfTextPage);
+    if(Number.isFinite(idx))pageIndex=idx;
+   }
+  }
+  const x=Math.max(120,Math.min((window.innerWidth||900)-120,(rect.left+rect.right)/2||300));
+  const y=Math.max(76,(rect.top||120)-10);
+  setActiveHighlight(null);
+  setSelectionDraft({text,pageIndex,blockIndex,startOffset,endOffset,x,y});
+ },[epub,page]);
+ const formatHighlightExcerpt=useCallback((selectedText:string,pageIndex:number)=>{
+  const locationLabel=epub&&chapters?t('reader.chapterName',{page:pageIndex+1}):t('highlight.pageRef',{page:pageIndex+1});
+  const quoted=selectedText.split(/\r?\n/).map(line=>`> ${line}`).join('\n');
+  return `${quoted}\n> —— 《${book.displayName}》 ${locationLabel}\n`;
+ },[book.displayName,chapters,epub,t]);
+ const sendExcerptToNote=useCallback((selectedText:string,pageIndex:number)=>{
+  const snippet=formatHighlightExcerpt(selectedText,pageIndex);
+  const handles=[appendToPrivateNote({kind:'BOOK',id:book.id},snippet)];
+  if(book.nodeId>0)handles.push(appendToPrivateNote({kind:'NODE',id:book.nodeId},snippet));
+  if(noteUndoTimer.current!==null)window.clearTimeout(noteUndoTimer.current);
+  setNoteUndo({undo:()=>{handles.forEach(h=>h.undo());}});
+  noteUndoTimer.current=window.setTimeout(()=>{noteUndoTimer.current=null;setNoteUndo(null);},6500);
+ },[book.id,book.nodeId,formatHighlightExcerpt]);
+ const undoLastNoteAppend=useCallback(()=>{
+  if(!noteUndo)return;
+  if(noteUndoTimer.current!==null){window.clearTimeout(noteUndoTimer.current);noteUndoTimer.current=null;}
+  const action=noteUndo;
+  setNoteUndo(null);
+  action.undo();
+  notifyToast('info',t('highlight.undoneNote'));
+ },[noteUndo,t]);
+ const saveHighlight=useCallback(async(color:HighlightColor)=>{
+  const draft=selectionDraft;
+  if(!draft)return;
+  setSelectionDraft(null);
+  window.getSelection?.()?.removeAllRanges();
+  try{
+   if(typeof api.addBookHighlight==='function'){
+    const created=await api.addBookHighlight({
+     bookId:book.id,
+     revision:book.revision,
+     pageIndex:draft.pageIndex,
+     blockIndex:draft.blockIndex,
+     startOffset:draft.startOffset,
+     endOffset:draft.endOffset,
+     selectedText:draft.text,
+     color,
+    });
+    if(alive.current)setHighlights(prev=>[...prev,created]);
+   }
+  }catch(e){
+   if(alive.current)setError(errorMessage(e));
+  }
+ },[book.id,book.revision,selectionDraft]);
+ const deleteHighlight=useCallback(async(id:number)=>{
+  setActiveHighlight(curr=>curr?.highlight.id===id?null:curr);
+  if(typeof api.removeBookHighlight!=='function')return;
+  try{
+   const remaining=await api.removeBookHighlight(book.id,book.revision,id);
+   if(alive.current)setHighlights(remaining);
+  }catch(e){
+   if(alive.current)setError(errorMessage(e));
+  }
+ },[book.id,book.revision]);
+ const recolorHighlight=useCallback(async(hl:BookHighlight,color:HighlightColor)=>{
+  if(hl.color===color){setActiveHighlight(null);return;}
+  setActiveHighlight(null);
+  if(typeof api.removeBookHighlight!=='function'||typeof api.addBookHighlight!=='function')return;
+  try{
+   // Create the recolored highlight before deleting the previous one so a write failure never drops the existing highlight.
+   let created:BookHighlight;
+   let remaining:BookHighlight[];
+   try{
+    created=await api.addBookHighlight({
+     bookId:book.id,
+     revision:book.revision,
+     pageIndex:hl.pageIndex,
+     blockIndex:hl.blockIndex,
+     startOffset:hl.startOffset,
+     endOffset:hl.endOffset,
+     selectedText:hl.selectedText,
+     note:hl.note,
+     color,
+    });
+    remaining=await api.removeBookHighlight(book.id,book.revision,hl.id);
+    if(alive.current)setHighlights(remaining.some(item=>item.id===created.id)?remaining:[...remaining,created]);
+   }catch(firstError){
+    if(String(firstError).includes('COMIC_PAGE_LIMIT')){
+     remaining=await api.removeBookHighlight(book.id,book.revision,hl.id);
+     created=await api.addBookHighlight({
+      bookId:book.id,
+      revision:book.revision,
+      pageIndex:hl.pageIndex,
+      blockIndex:hl.blockIndex,
+      startOffset:hl.startOffset,
+      endOffset:hl.endOffset,
+      selectedText:hl.selectedText,
+      note:hl.note,
+      color,
+     });
+     if(alive.current)setHighlights([...remaining,created]);
+    }else{
+     throw firstError;
+    }
+   }
+  }catch(e){
+   if(alive.current)setError(errorMessage(e));
+  }
+ },[book.id,book.revision]);
+ const handleHighlightClick=useCallback((hl:BookHighlight,rect:DOMRect)=>{
+  setSelectionDraft(null);
+  const x=Math.max(120,Math.min(window.innerWidth-120,rect.left+rect.width/2));
+  const y=Math.max(56,rect.top-10);
+  setActiveHighlight({highlight:hl,x,y});
+ },[]);
  const root=useRef<HTMLElement>(null);const viewport=useRef<HTMLDivElement>(null);const pdf=useRef<PDFDocumentProxy|null>(null);
  const [size,setSize]=useState({width:900,height:600,top:0});const generation=useRef(0);const pendingProgress=useRef<{page:number;position?:TextPosition}|null>(null);const timer=useRef<number|null>(null);const saveChain=useRef<Promise<void>>(Promise.resolve());const alive=useRef(true);const onProgressRef=useRef(onProgress);onProgressRef.current=onProgress;
  const pdfDesiredScroll=useRef<number|null>(initialStartPage);const pdfAnchor=useRef({index:initialStartPage,offset:0});
@@ -538,13 +702,13 @@ export function DocumentReaderPage({opened,initialPage,onBack,onProgress,onMenuA
  const canNextAction=epub?currentPageReady&&(canSequenceNext||!(page===count-1&&(textSettings.mode==='PAGED'?screen===screens-1:verticalBounds.end))):pdfMode==='PAGED'?currentPageReady&&(canSequenceNext||page<count-1):pdfReady&&(canSequenceNext||!pdfAtScrollBottom);
  useEffect(()=>{onMenuActions?.({previous:()=>step(-1),next:()=>step(1),fullscreen:()=>void fullscreen(),bookmark:()=>void bookmark(),canPrevious:canPrevAction,canNext:canNextAction,canBookmark:!bookmarkBusy&&currentPageReady});},[onMenuActions,step,fullscreen,bookmark,canPrevAction,canNextAction,bookmarkBusy,currentPageReady]);
  useEffect(()=>()=>onMenuActions?.(null),[onMenuActions]);
- useEffect(()=>{const handler=(e:KeyboardEvent)=>{if(e.defaultPrevented||e.isComposing||document.querySelector('dialog[open]'))return;if(e.target instanceof HTMLElement&&e.target.closest('.reader-page-thumbnails')){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();setOverview(false);}return;}if(e.altKey||e.ctrlKey||e.metaKey||e.target instanceof HTMLElement&&e.target.closest('input,select,textarea,[role=combobox],[role=listbox],[role=menu]'))return;if(e.target instanceof HTMLElement&&e.target.closest('button,a,[role=button]')&&[' ','Enter'].includes(e.key))return;if(['ArrowRight','PageDown',' '].includes(e.key)){e.preventDefault();step(1);}else if(['ArrowLeft','PageUp'].includes(e.key)){e.preventDefault();step(-1);}else if(e.key==='Home')jump(0);else if(e.key==='End')jump(count-1);else if(e.key.toLowerCase()==='f')void fullscreen();else if(e.key.toLowerCase()==='b')void bookmark();else if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(document.fullscreenElement)void document.exitFullscreen();else if(overview)setOverview(false);else if(tocOpen)setTocOpen(false);else if(panel)setPanel(null);else void exit();}};window.addEventListener('keydown',handler,true);return()=>window.removeEventListener('keydown',handler,true);},[page,count,jump,step,fullscreen,bookmark,exit,tocOpen,panel,overview]);
+ useEffect(()=>{const handler=(e:KeyboardEvent)=>{if(e.defaultPrevented||e.isComposing||document.querySelector('dialog[open]'))return;if(e.target instanceof HTMLElement&&e.target.closest('.reader-page-thumbnails')){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();setOverview(false);}return;}if(e.altKey||e.ctrlKey||e.metaKey||e.target instanceof HTMLElement&&e.target.closest('input,select,textarea,[role=combobox],[role=listbox],[role=menu]'))return;if(e.target instanceof HTMLElement&&e.target.closest('button,a,[role=button]')&&[' ','Enter'].includes(e.key))return;const vrl=epub&&textSettings.writingMode==='VERTICAL_RL';if(['PageDown',' '].includes(e.key)){e.preventDefault();step(1);}else if(e.key==='PageUp'){e.preventDefault();step(-1);}else if(e.key==='ArrowRight'){e.preventDefault();step(vrl?-1:1);}else if(e.key==='ArrowLeft'){e.preventDefault();step(vrl?1:-1);}else if(e.key==='Home')jump(0);else if(e.key==='End')jump(count-1);else if(e.key.toLowerCase()==='f')void fullscreen();else if(e.key.toLowerCase()==='b')void bookmark();else if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(document.fullscreenElement)void document.exitFullscreen();else if(overview)setOverview(false);else if(tocOpen)setTocOpen(false);else if(panel)setPanel(null);else void exit();}};window.addEventListener('keydown',handler,true);return()=>window.removeEventListener('keydown',handler,true);},[page,count,jump,step,fullscreen,bookmark,exit,tocOpen,panel,overview,epub,textSettings.writingMode]);
  const progress=t(chapters?'ebook.chapterProgress':'comic.progress',{page:page+1,count});
  const textFilter=[textSettings.brightness,textSettings.contrast,textSettings.saturation].every(value=>value===100)&&textSettings.sepia===0&&textSettings.hue===0&&!textSettings.negative?'none':`brightness(${textSettings.brightness}%) contrast(${textSettings.contrast}%) saturate(${textSettings.saturation}%) sepia(${textSettings.sepia}%) hue-rotate(${textSettings.hue}deg)${textSettings.negative?' invert(1)':''}`;
  const pdfSkinOptions=PDF_READER_SKIN_ORDER.map(id=>({id,label:t((id==='ORIGINAL'?'text.pdfSkinORIGINAL':`text.theme${id}`) as MessageKey)}));
  const textSkinOptions=TEXT_READER_THEME_ORDER.map(id=>({id,label:t(`text.theme${id}` as MessageKey)}));
- const isPdfLightPaper=!epub&&['PAPER','SEPIA','SOLARIZED','GREEN'].includes(pdfSkin);
- const isPdfDarkSkin=!epub&&['DUSK','NORD','NIGHT'].includes(pdfSkin);
+ const isPdfLightPaper=!epub&&pdfPageAdapt&&['PAPER','SEPIA','SOLARIZED','GREEN'].includes(pdfSkin);
+ const isPdfDarkSkin=!epub&&pdfPageAdapt&&['DUSK','NORD','NIGHT'].includes(pdfSkin);
  const hasToc=epub||pdfOutline.length>0;
  const activeOutlineValue=useMemo(()=>{
   if(!pdfOutline.length)return '';
@@ -555,6 +719,8 @@ export function DocumentReaderPage({opened,initialPage,onBack,onProgress,onMenuA
   return `outline-${best}`;
  },[pdfOutline,page]);
  const pdfLoading=!epub&&(!pdfReady||(pdfMode==='PAGED'&&!currentPdfReady));
+ const togglePdfZoom=useCallback(()=>setZoom(z=>z>1.05?1:1.75),[]);
+ const pdfPointerNav=useReaderPointerNav({viewportRef:viewport,enabled:!epub&&pdfReady,paged:pdfMode==='PAGED',rtl:false,onStep:delta=>step(delta),onToggleZoom:togglePdfZoom});
 
  return <ReaderShell ref={root} className={`comic-reader document-reader controls-visible reader-bg-${background.toLowerCase()}${hasSkin?' has-reading-skin':''}${isPdfDarkSkin?' is-pdf-dark-skin':''}`} readingSkin={hasSkin?activeSkin:undefined} style={hasSkin?skinVars:undefined} title={book.displayName}
  sidePanel={overview&&thumbnailSource&&<ReaderPageThumbnails identity={`${book.id}:${book.revision}`} count={count} currentPage={page} source={thumbnailSource} onJump={jump} onClose={()=>setOverview(false)} labels={{title:t('overview.title'),close:t('common.close'),page:n=>t('overview.page',{page:n}),loading:t('overview.loading'),failed:t('overview.failed'),retry:t('overview.retry'),current:t('overview.current')}}/>}
@@ -562,14 +728,17 @@ export function DocumentReaderPage({opened,initialPage,onBack,onProgress,onMenuA
  header={<><ReaderHeader onOverview={!epub&&pdfReady?()=>{setPanel(null);setTocOpen(false);setOverview(v=>!v);}:undefined} overviewOpen={overview} onFind={()=>find.setOpen(true)} title={book.displayName} onBack={()=>void exit()} onSettings={()=>{setOverview(false);setTocOpen(false);setPanel(p=>p==='SETTINGS'?null:'SETTINGS');}} settingsOpen={panel==='SETTINGS'} extraActions={<><button ref={skinTriggerRef} className="button secondary reader-skin-trigger" type="button" aria-label={t('text.pdfSkin')} title={t('text.pdfSkin')} aria-expanded={panel==='SKIN'} onClick={()=>{setOverview(false);setTocOpen(false);setPanel(p=>p==='SKIN'?null:'SKIN');}}><Icon name="palette"/><span>{v2.skinShortLabel}</span></button><button className="icon-button" type="button" aria-label={t('note.title')} title={t('note.title')} aria-expanded={panel==='NOTE'} onClick={()=>{setOverview(false);setTocOpen(false);setPanel(p=>p==='NOTE'?null:'NOTE');}}><Icon name="edit"/></button></>} onFullscreen={()=>void fullscreen()}/><ReaderFindBar find={find} total={count}/></>}
  footer={<ReaderFooter status={epub?t(chapters?'reader.chapterStatus':'reader.segmentStatus',{page:page+1,count}):progress} page={page} count={count} chapters={chapters} canPrevious={canPrevAction} canNext={canNextAction} onPrevious={()=>step(-1)} onNext={()=>step(1)} onJump={jump} onToc={hasToc?()=>setTocOpen(v=>!v):undefined} tocOpen={tocOpen} bookmarked={bookmarks.includes(page)} bookmarkDisabled={bookmarkBusy||!currentPageReady} onBookmark={()=>void bookmark()} bookmarks={bookmarks} onBookmarkJump={index=>jump(index,bookmarkPositions.current[index])}/>}>
 
-  <div ref={viewport} onWheel={event=>{const v=event.currentTarget;if(event.deltaY>0&&canSequenceNext&&reachedEnd&&v.scrollTop>=v.scrollHeight-v.clientHeight-3)switchAction.current();}} onScroll={event=>{const top=event.currentTarget.scrollTop;if(top+event.currentTarget.clientHeight<event.currentTarget.scrollHeight-100)setEndSeen(false);if(!epub&&pdfMode!=='PAGED'&&pdfScrollLayout){const idx=atPdfOffset(top);pdfAnchor.current={index:idx,offset:top-(pdfScrollLayout.offsets[idx]??0)};setSize(prev=>({...prev,top}));const activePage=atPdfOffset(top+Math.min(120,size.height*0.25));if(activePage!==page)setPage(activePage);}else if(!epub&&currentPdfReady&&page===count-1&&top>=event.currentTarget.scrollHeight-event.currentTarget.clientHeight-3){setEndSeen(true);}}} className={`reader-viewport document-viewport${epub?` is-epub${textSettings.mode==='PAGED'?' is-paged':''}`:` is-pdf-${pdfMode.toLowerCase()}`}`} style={epub?{filter:textFilter,padding:`${textSettings.verticalMargin}px ${textSettings.horizontalMargin}px`}:undefined}>
-   {epub?<div ref={textFrame} className="text-page-frame" style={{width:readingWidth,height:textSettings.mode==='PAGED'?readingHeight:undefined}}><EpubContent highlight={find.open?find.matches.filter(m=>m.page===page).flatMap(m=>(m.ranges??[m]).map(r=>({...r,current:m===selectedMatch}))):undefined} blocks={blocks} zoom={zoom} height={readingHeight} settings={textSettings} columnWidth={readingWidth} readingWidth={readingWidth} screen={screen} source={{bookId:book.id,chapter:page,revision:book.revision}} onLayout={onImageLayout}/></div>:
+  <div ref={viewport} {...(!epub?pdfPointerNav.handlers:{})} onClick={event=>{if(activeHighlight)setActiveHighlight(null);if(!epub)pdfPointerNav.handlers.onClick(event);}} onMouseUp={captureSelection} onKeyUp={captureSelection} onWheel={event=>{const v=event.currentTarget;if(epub&&textSettings.writingMode==='VERTICAL_RL'&&Math.abs(event.deltaY)>Math.abs(event.deltaX)){v.scrollLeft-=event.deltaY;return;}if(event.deltaY>0&&canSequenceNext&&reachedEnd&&v.scrollTop>=v.scrollHeight-v.clientHeight-3)switchAction.current();}} onScroll={event=>{const top=event.currentTarget.scrollTop;if(top+event.currentTarget.clientHeight<event.currentTarget.scrollHeight-100)setEndSeen(false);if(!epub&&pdfMode!=='PAGED'&&pdfScrollLayout){const idx=atPdfOffset(top);pdfAnchor.current={index:idx,offset:top-(pdfScrollLayout.offsets[idx]??0)};setSize(prev=>({...prev,top}));const activePage=atPdfOffset(top+Math.min(120,size.height*0.25));if(activePage!==page)setPage(activePage);}else if(!epub&&currentPdfReady&&page===count-1&&top>=event.currentTarget.scrollHeight-event.currentTarget.clientHeight-3){setEndSeen(true);}}} className={`reader-viewport document-viewport${epub?` is-epub${textSettings.mode==='PAGED'?' is-paged':''}${textSettings.writingMode==='VERTICAL_RL'?' is-vertical-rl':''}`:` is-pdf-${pdfMode.toLowerCase()}${pdfPointerNav.panning?' is-panning':''}${zoom>1.01||fit==='NATIVE'?' is-pannable':''}`}`} style={epub?{filter:textFilter,padding:`${textSettings.verticalMargin}px ${textSettings.horizontalMargin}px`}:undefined}>
+   {epub?<div ref={textFrame} className="text-page-frame" style={{width:readingWidth,height:textSettings.mode==='PAGED'?readingHeight:undefined}}><EpubContent highlight={find.open?find.matches.filter(m=>m.page===page).flatMap(m=>(m.ranges??[m]).map(r=>({...r,current:m===selectedMatch}))):undefined} userHighlights={highlights.filter(h=>h.pageIndex===page)} onClickHighlight={handleHighlightClick} blocks={blocks} zoom={zoom} height={readingHeight} settings={textSettings} columnWidth={readingWidth} readingWidth={readingWidth} screen={screen} source={{bookId:book.id,chapter:page,revision:book.revision}} onLayout={onImageLayout}/></div>:
    pdfReady&&pdfEngine?(
     pdfMode==='PAGED'&&singlePdfMetrics?(
      <PdfPageView
       engine={pdfEngine}
       metrics={singlePdfMetrics}
       paperTint={isPdfLightPaper}
+      pdfDoc={pdf.current}
+      userHighlights={highlights.filter(h=>h.pageIndex===page)}
+      onClickHighlight={handleHighlightClick}
       searchMarks={selectedMatch?.page===page&&selectedMatch.rects?selectedMatch.rects.map(rect=>({rect})):undefined}
       ariaLabel={progress}
      />
@@ -583,6 +752,9 @@ export function DocumentReaderPage({opened,initialPage,onBack,onProgress,onMenuA
          engine={pdfEngine}
          metrics={itemMetrics}
          paperTint={isPdfLightPaper}
+         pdfDoc={pdf.current}
+         userHighlights={highlights.filter(h=>h.pageIndex===idx)}
+         onClickHighlight={handleHighlightClick}
          searchMarks={selectedMatch?.page===idx&&selectedMatch.rects?selectedMatch.rects.map(rect=>({rect})):undefined}
          ariaLabel={t('comic.progress',{page:idx+1,count})}
         />
@@ -593,15 +765,35 @@ export function DocumentReaderPage({opened,initialPage,onBack,onProgress,onMenuA
    ):null}
    {(epub?readyPage!==page:pdfLoading)&&!error&&<p className="reader-loading">{t('comic.loading')}</p>}
   </div>
+  {selectionDraft&&<div className="reader-selection-bar" role="toolbar" aria-label={t('highlight.title')} style={{left:`${selectionDraft.x}px`,top:`${selectionDraft.y}px`}} onPointerDown={e=>e.stopPropagation()}>
+   {(['yellow','green','blue','red'] as const).map(color=><button key={color} type="button" className={`hl-dot hl-${color}`} aria-label={`${t('highlight.add')} (${color})`} title={t('highlight.add')} onClick={()=>void saveHighlight(color)}/>)}
+   <button type="button" className="button primary" onClick={()=>{const draft=selectionDraft;setSelectionDraft(null);window.getSelection?.()?.removeAllRanges();sendExcerptToNote(draft.text,draft.pageIndex);}}>{t('highlight.sendToNote')}</button>
+   <button type="button" className="button ghost" onClick={()=>{const snippet=formatHighlightExcerpt(selectionDraft.text,selectionDraft.pageIndex);void navigator.clipboard?.writeText(snippet).then(()=>notifyToast('success',v2.copiedTyporaSnippet)).catch(()=>undefined);setSelectionDraft(null);window.getSelection?.()?.removeAllRanges();}}>{v2.copyTyporaSnippet}</button>
+   <button type="button" className="button ghost" onClick={()=>{void navigator.clipboard?.writeText(selectionDraft.text);setSelectionDraft(null);window.getSelection?.()?.removeAllRanges();}}>{t('highlight.copy')}</button>
+  </div>}
+  {activeHighlight&&!selectionDraft&&<div className="reader-selection-bar" role="toolbar" aria-label={t('highlight.title')} style={{left:`${activeHighlight.x}px`,top:`${activeHighlight.y}px`}} onPointerDown={e=>e.stopPropagation()} onClick={e=>e.stopPropagation()}>
+   {(['yellow','green','blue','red'] as const).map(color=><button key={color} type="button" className={`hl-dot hl-${color}${activeHighlight.highlight.color===color?' is-active':''}`} aria-label={`${t('highlight.changeColor')} (${color})`} title={t('highlight.changeColor')} onClick={()=>void recolorHighlight(activeHighlight.highlight,color)}/>)}
+   <button type="button" className="button ghost" onClick={()=>{const hl=activeHighlight.highlight;setActiveHighlight(null);sendExcerptToNote(hl.selectedText,hl.pageIndex);}}>{t('highlight.sendToNote')}</button>
+   <button type="button" className="button ghost" onClick={()=>{const hl=activeHighlight.highlight;const snippet=formatHighlightExcerpt(hl.selectedText,hl.pageIndex);void navigator.clipboard?.writeText(snippet).then(()=>notifyToast('success',v2.copiedTyporaSnippet)).catch(()=>undefined);setActiveHighlight(null);}}>{v2.copyTyporaSnippet}</button>
+   <button type="button" className="button primary" onClick={()=>void deleteHighlight(activeHighlight.highlight.id)}>{t('highlight.cancel')}</button>
+  </div>}
+  {noteUndo&&<div className="reader-undo-banner" role="status">
+   <span>{t('highlight.addedToNote')}</span>
+   <button type="button" className="button primary" onClick={undoLastNoteAppend}>{t('highlight.undoNote')}</button>
+   <button type="button" className="icon-button" aria-label={t('common.close')} onClick={()=>{if(noteUndoTimer.current!==null){window.clearTimeout(noteUndoTimer.current);noteUndoTimer.current=null;}setNoteUndo(null);}}><Icon name="close"/></button>
+  </div>}
   {error&&<div className="reader-error" role="alert"><p>{error}</p></div>}
   {exitFailed&&<div className="reader-error reader-exit-guard" role="alert"><p>{v2.readerExitSaveFailed}</p><div className="wb-unsaved-actions"><button className="button primary" type="button" onClick={()=>void exit()}>{v2.readerRetryExit}</button><button className="button ghost" type="button" onClick={()=>void forceExit()}>{v2.readerForceLeave}</button></div></div>}
 
   {hasToc&&tocOpen&&<aside className="reader-toc-panel" id="reader-contents" aria-label={t('book.toc')}>
    <div className="reader-panel-heading"><strong>{t('book.toc')}</strong><button className="icon-button" type="button" aria-label={t('common.close')} onClick={()=>setTocOpen(false)}><Icon name="close"/></button></div>
    {epub?(
-    <Select className="reader-toc" aria-label={t('book.toc')} value={`page-${page}`} onChange={event=>{const value=event.target.value;if(value.startsWith('nav-')){const entry=opened.navigation?.[Number(value.slice(4))];if(entry)jump(entry.pageIndex,undefined,entry.fragment??undefined);}else jump(Number(value.slice(5)));setTocOpen(false);}}>
+    <Select className="reader-toc" aria-label={t('book.toc')} value={`page-${page}`} onChange={event=>{const value=event.target.value;if(value.startsWith('nav-')){const entry=opened.navigation?.[Number(value.slice(4))];if(entry){if(entry.fragment?.startsWith('txt-block-')){const blockIndex=Number(entry.fragment.slice(10));jump(entry.pageIndex,Number.isFinite(blockIndex)?{blockIndex,characterOffset:0}:undefined);}else{jump(entry.pageIndex,undefined,entry.fragment??undefined);}}}else jump(Number(value.slice(5)));setTocOpen(false);}}>
+     {book.documentFormat==='TXT'&&opened.navigation?.length
+      ?opened.navigation.map((item,idx)=><option key={`nav-${idx}`} value={`nav-${idx}`}>{item.title}</option>)
+      :null}
      {opened.pages.map(item=><option key={`page-${item.pageIndex}`} value={`page-${item.pageIndex}`}>{friendlyChapterTitle(item.pageName,t('reader.chapterName',{page:item.pageIndex+1}))}</option>)}
-     {opened.navigation?.filter(item=>item.fragment).map(item=><option key={`nav-${opened.navigation!.indexOf(item)}`} value={`nav-${opened.navigation!.indexOf(item)}`}>{item.title}</option>)}
+     {book.documentFormat!=='TXT'&&opened.navigation?.filter(item=>item.fragment).map(item=><option key={`nav-${opened.navigation!.indexOf(item)}`} value={`nav-${opened.navigation!.indexOf(item)}`}>{item.title}</option>)}
     </Select>
    ):(
     <Select className="reader-toc" aria-label={t('book.toc')} value={activeOutlineValue} onChange={event=>{const value=event.target.value;if(value.startsWith('outline-')){const entry=pdfOutline[Number(value.slice(8))];if(entry)jump(entry.pageIndex);}setTocOpen(false);}}>
@@ -618,10 +810,15 @@ export function DocumentReaderPage({opened,initialPage,onBack,onProgress,onMenuA
     {textSettings.theme==='CUSTOM'&&<div className="reader-colors"><label><span>{t('comic.background')}</span><input type="color" aria-label={t('comic.background')} value={textSettings.backgroundColor} onChange={e=>changeTextSettings({...textSettings,backgroundColor:e.target.value})}/></label><label><span>{t('text.textColor')}</span><input type="color" aria-label={t('text.textColor')} value={textSettings.textColor} onChange={e=>changeTextSettings({...textSettings,textColor:e.target.value})}/></label></div>}
    </div>:<div className="reader-skin-quick-group">
     <ReadingSkinPicker showLabels ariaLabel={t('text.pdfSkin')} options={pdfSkinOptions} value={pdfSkin} onChange={changePdfSkin}/>
+    {pdfSkin!=='ORIGINAL'&&<label className="switch-field settings-switch-row"><span>{t('text.pdfTintContent')}</span><input type="checkbox" aria-label={t('text.pdfTintContent')} checked={pdfPageAdapt} onChange={e=>changePdfPageAdapt(e.target.checked)}/><i/></label>}
    </div>}
   </aside>}
 
   {panel==='NOTE'&&<aside className="reader-panel" aria-label={t('note.title')}><div className="reader-panel-heading"><strong>{t('note.title')}</strong><button className="icon-button" type="button" aria-label={t('comic.close')} onClick={()=>setPanel(null)}><Icon name="close"/></button></div>
+   <div className="reader-highlights-section">
+    <strong>{t('highlight.title')} ({highlights.length})</strong>
+    {highlights.length===0?<small className="field-hint">{t('highlight.empty')}</small>:<div className="reader-highlights-list">{highlights.map(item=><div key={item.id} className={`reader-highlight-item hl-${item.color}`}><button type="button" className="reader-highlight-quote" onClick={()=>{jump(item.pageIndex,epub?{blockIndex:item.blockIndex,characterOffset:item.startOffset}:undefined);setPanel(null);}}>{item.selectedText}</button><div className="reader-highlight-meta"><span>{epub&&chapters?t('reader.chapterName',{page:item.pageIndex+1}):t('highlight.pageRef',{page:item.pageIndex+1})}</span><button type="button" className="button ghost" onClick={()=>{const snippet=formatHighlightExcerpt(item.selectedText,item.pageIndex);void navigator.clipboard?.writeText(snippet).then(()=>notifyToast('success',v2.copiedTyporaSnippet)).catch(()=>undefined);}}>{v2.copyTyporaSnippet}</button><button type="button" className="button ghost" onClick={()=>sendExcerptToNote(item.selectedText,item.pageIndex)}>{t('highlight.sendToNote')}</button><button type="button" className="button ghost" aria-label={t('highlight.remove')} onClick={()=>void deleteHighlight(item.id)}>×</button></div></div>)}</div>}
+   </div>
    <PrivateNote target={{kind:'BOOK',id:book.id}}/><CoverButton target={{kind:'BOOK',id:book.id}}/>
   </aside>}
 
@@ -631,7 +828,7 @@ export function DocumentReaderPage({opened,initialPage,onBack,onProgress,onMenuA
     <label><span>{t('comic.mode')}</span><Select aria-label={t('comic.mode')} value={pdfMode} onChange={e=>{userChosePdfMode.current=true;const next=e.target.value as PdfReadingMode;if(next!=='PAGED')pdfDesiredScroll.current=page;setPdfMode(next);}}><option value="PAGED">{t('comic.paged')}</option><option value="SCROLL">{t('comic.scroll')}</option><option value="WEBTOON">{t('comic.webtoon')}</option></Select></label>
     <label><span>{t('comic.fit')}</span><Select aria-label={t('comic.fit')} value={fit} onChange={e=>{setFit(e.target.value as typeof fit);setZoom(1);}}><option value="PAGE">{t('comic.fitPage')}</option><option value="WIDTH">{t('comic.fitWidth')}</option><option value="NATIVE">{t('comic.native')}</option></Select></label>
     <label><span>{t('comic.zoom')}</span><input type="range" aria-label={t('comic.zoom')} min={0.25} max={3} step={0.05} value={zoom} onChange={e=>setZoom(Number(e.target.value))}/><output>{Math.round(zoom*100)}%</output></label><button className="button secondary" type="button" onClick={()=>setZoom(1)}>{t('comic.reset')}</button>
-    {pdfSkin==='ORIGINAL'&&<label><span>{t('comic.background')}</span><Select aria-label={t('comic.background')} value={background} onChange={e=>setBackground(e.target.value)}><option value="BLACK">{t('comic.black')}</option><option value="GRAY">{t('comic.gray')}</option><option value="WHITE">{t('comic.white')}</option></Select></label>}
+    <label><span>{t('comic.background')}</span><Select aria-label={t('comic.background')} value={background} onChange={e=>{setBackground(e.target.value);if(pdfSkin!=='ORIGINAL')changePdfSkin('ORIGINAL');}}><option value="BLACK">{t('comic.black')}</option><option value="GRAY">{t('comic.gray')}</option><option value="WHITE">{t('comic.white')}</option></Select></label>
    </>}
   </></aside>}
  </ReaderShell>;

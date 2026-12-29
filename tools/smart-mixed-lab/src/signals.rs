@@ -125,8 +125,8 @@ pub fn cover(name: &str) -> bool {
 pub fn intermediate(name: &str) -> bool {
     let s = name.to_ascii_lowercase();
     if [
-        "pdf", "cbz", "epub", "txt", "mobi", "azw3", "jpg", "png", "images", "ing_pdf", "ing_jpg",
-        "volumes", "chapters", "卷", "章节", "正篇", "本篇", "正文",
+        "pdf", "cbz", "cb7", "epub", "txt", "mobi", "azw3", "jpg", "png", "images", "ing_pdf",
+        "ing_jpg", "volumes", "chapters", "卷", "章节", "正篇", "本篇", "正文",
     ]
     .contains(&s.as_str())
     {

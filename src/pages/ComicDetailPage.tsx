@@ -7,6 +7,8 @@ import type {ComicBook} from '../types/comic';
 import type {WorkDetailPageProps} from './WorkDetailPage';
 import {api} from '../lib/api';
 import {useI18n} from '../lib/i18n';
+import {notifyToast} from '../lib/toast';
+import {workbenchV2Copy} from '../lib/workbenchV2Copy';
 import {appendSeriesSuffix, canBindBangumi, nodeTypeLabel, nodeDisplayTitle, bindingDisplayTitle, errorMessage} from '../lib/format';
 import {useCoverDataUrl} from '../hooks/useCoverDataUrl';
 import {PosterImage} from '../components/PosterImage';
@@ -44,7 +46,7 @@ export function ComicDetailPage(props: WorkDetailPageProps) {
   const {detail, coverRevision, onBack, onRoot, onBreadcrumb, rootLabel, onBangumi,
     onRetryCover, onClearBangumi, onOpenBangumi, onMenu, onReadComic,
     onOpenChild, onOpenResource, onRevealResource} = props;
-  const {t} = useI18n();
+  const {t, language} = useI18n();
   const node = detail?.node ?? null;
   const snapshotBooks = detail?.comicBooks;
   const [legacyResult, setLegacyResult] = useState<{id: number; updatedAt: string; books: ComicBook[] | null; error: string} | null>(null);
@@ -88,7 +90,7 @@ export function ComicDetailPage(props: WorkDetailPageProps) {
       <section className="detail-hero">
         <div ref={coverFrameRef} className={`detail-cover ${coverUrl && !failed ? 'has-cover' : ''}`}>{coverUrl && !failed ? <PosterImage alt={t('detail.coverAlt', {title})} cacheKey={coverCacheKey} src={coverUrl} onError={() => {setImageFailed(true);onCoverError?.();}}/> : <><Icon name="work"/><span>{t(failed ? 'detail.coverFailed' : 'detail.noCover')}</span></>}</div>
         <div className="detail-copy">
-          <p className="eyebrow">{nodeTypeLabel(node.nodeType)}{node.manualTypeOverride&&` · ${t('node.manual')}`}</p><h1>{title}</h1><p className="detail-folder-name" title={node.folderName}>{node.folderName}</p><p className="detail-path" title={`${node.absolutePath} (${t('menu.copyPath')})`} onClick={() => { void navigator.clipboard?.writeText(node.absolutePath); }}>{node.absolutePath}</p>
+          <p className="eyebrow">{nodeTypeLabel(node.nodeType)}{node.manualTypeOverride&&` · ${t('node.manual')}`}</p><h1>{title}</h1><p className="detail-folder-name" title={node.folderName}>{node.folderName}</p><p className="detail-path" title={`${node.absolutePath} (${t('menu.copyPath')})`} onClick={() => { void navigator.clipboard?.writeText(node.absolutePath).then(() => notifyToast('success', workbenchV2Copy[language].pathCopied)).catch(() => undefined); }}><span>{node.absolutePath}</span><Icon name="file" /></p>
           <div className="detail-stats">{books === null ? <span>{t('common.unknown')}</span> : <DetailCount count={reading.count} message="comic.readableCount"/>}</div>
           <div className="detail-actions"><ContinueReadingAction books={books??[]} onRead={(book,list)=>onReadComic?.(book,list)}/>{metadata.actions}<button className="button ghost detail-more" onClick={event => onMenu(event, node)} aria-label={t('detail.organize')} title={t('detail.organize')} type="button"><Icon name="more"/></button></div>
           {canBindBangumi(node)&&<MetadataBindingPanel provider="Bangumi" subjectId={node.binding?.providerSubjectId} label={node.binding?t('detail.bound',{id:node.binding.providerSubjectId}):t('provider.bangumi')} title={node.binding?bindingDisplayTitle(node)??title:t('detail.unbound')} onOpen={node.binding?onOpenBangumi:undefined} openLabel={t('detail.openBangumi')} error={node.binding&&(failed||node.binding.coverDownloadError)?t('detail.bindingCoverFailed'):undefined}>

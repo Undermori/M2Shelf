@@ -4,7 +4,7 @@ export type IconName =
   | "archive" | "arrow-left" | "bangumi" | "match" | "tmdb" | "check" | "chevron" | "chevron-down" | "chevron-up" | "clock" | "shelf"
   | "close" | "database" | "download" | "edit" | "external" | "file" | "folder"
   | "folder-open" | "grid" | "image" | "info" | "list" | "more"
-  | "book" | "play" | "plus" | "refresh" | "search" | "settings" | "shield"
+  | "book" | "play" | "pause" | "skip-prev" | "skip-next" | "shuffle" | "repeat" | "repeat-one" | "volume" | "volume-mute" | "lyrics" | "queue" | "plus" | "refresh" | "search" | "settings" | "shield"
   | "stop" | "star" | "trash" | "warning" | "work" | "audio" | "subtitle" | "font"
   | "filter" | "globe" | "tag" | "bookmark" | "pin" | "eye-off" | "palette";
 
@@ -45,6 +45,16 @@ const paths: Record<IconName, ReactNode> = {
   list: <><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="4.5" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="4.5" cy="18" r="1.15" fill="currentColor" stroke="none"/></>,
   more: <><circle cx="5" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1" fill="currentColor" stroke="none"/></>,
   play: <path d="m8 5 11 7-11 7V5Z"/>,
+  pause: <><rect x="6.5" y="5" width="4" height="14" rx="1"/><rect x="13.5" y="5" width="4" height="14" rx="1"/></>,
+  "skip-prev": <><path d="M6 5v14"/><path d="M18 6 9 12l9 6V6Z"/></>,
+  "skip-next": <><path d="M18 5v14"/><path d="M6 6l9 6-9 6V6Z"/></>,
+  shuffle: <><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></>,
+  repeat: <><path d="m17 2 4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></>,
+  "repeat-one": <><path d="m17 2 4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/><path d="M11.5 10h1v4"/></>,
+  volume: <><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></>,
+  "volume-mute": <><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="m22 9-6 6M16 9l6 6"/></>,
+  lyrics: <><path d="M4 6h16M4 11h11M4 16h8"/><circle cx="17.5" cy="17.5" r="2"/><path d="M19.5 17.5V11l2.5-.6"/></>,
+  queue: <><path d="M4 6h12M4 11h12M4 16h8"/><path d="m16 14 5 3-5 3v-6Z"/></>,
   plus: <path d="M12 5v14M5 12h14"/>,
   refresh: <><path d="M20 7v5h-5"/><path d="M19 12a7 7 0 1 0-2 5"/></>,
   search: <><circle cx="11" cy="11" r="7"/><path d="m16.5 16.5 4 4"/></>,

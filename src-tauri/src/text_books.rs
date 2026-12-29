@@ -1,18 +1,95 @@
 //! Plain-text books. Stable byte segments keep bookmarks independent of typography.
 use crate::{
-    comics::{IndexedPage, MAX_PAGES},
+    comics::{BookNavigation, IndexedPage, MAX_PAGES},
     db::AppResult,
     ebooks::EpubBlock,
 };
 use encoding_rs::{Encoding, GB18030, UTF_16BE, UTF_16LE, UTF_8};
+use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
+    sync::OnceLock,
 };
 
 pub const MAX_TEXT_BYTES: u64 = 32 * 1024 * 1024;
 const SEGMENT_BYTES: usize = 8192;
+const MAX_TXT_CHAPTERS: usize = 2000;
+pub const TXT_BLOCK_FRAGMENT_PREFIX: &str = "txt-block-";
+
+pub fn is_chapter_heading(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let char_count = trimmed.chars().count();
+    if char_count > 80 {
+        return false;
+    }
+    if trimmed.ends_with(['。', '，', '；', ';', ',', '”', '」', '』']) {
+        return false;
+    }
+    static CN_CHAPTER: OnceLock<Regex> = OnceLock::new();
+    static SPECIAL_CHAPTER: OnceLock<Regex> = OnceLock::new();
+    static EN_CHAPTER: OnceLock<Regex> = OnceLock::new();
+    static JP_NUM_CHAPTER: OnceLock<Regex> = OnceLock::new();
+    let cn = CN_CHAPTER.get_or_init(|| {
+        Regex::new(r"^第\s*[0-9０-９一二三四五六七八九十百千万两兩〇零]+\s*[章节回卷部篇话話節节集册冊](?:$|[\s:：·\-—、\)）\]】].*)")
+            .expect("cn chapter regex")
+    });
+    if cn.is_match(trimmed) {
+        return true;
+    }
+    let special = SPECIAL_CHAPTER.get_or_init(|| {
+        Regex::new(r"^(?:序章|序幕|楔子|引子|前言|后记|後記|尾声|尾聲|终章|終章|番外|外传|外傳|幕间|幕間|间章|間章|プロローグ|エピローグ|あとがき|前書き)(?:$|[\s:：·\-—0-9０-９一二三四五六七八九十].*)")
+            .expect("special chapter regex")
+    });
+    if special.is_match(trimmed) {
+        return true;
+    }
+    let en = EN_CHAPTER.get_or_init(|| {
+        Regex::new(r"(?i)^(?:chapter|part|volume|book|prologue|epilogue|interlude|appendix)(?:$|\s+[0-9ivx]+(?:$|[\s:：.\-—].*)|[:：\-—].*)")
+            .expect("en chapter regex")
+    });
+    if en.is_match(trimmed) {
+        return true;
+    }
+    let jp = JP_NUM_CHAPTER.get_or_init(|| {
+        Regex::new(r"^(?:[0-9０-９]{1,4}\s*話)(?:$|[\s:：·\-—].*)").expect("jp chapter regex")
+    });
+    jp.is_match(trimmed)
+}
+
+/// Extract virtual chapter TOC from an already-validated TXT handle without modifying stable segments.
+pub fn navigation(file: &mut File, indexed: &[(i64, String)]) -> AppResult<Vec<BookNavigation>> {
+    let size = file.metadata().map_err(|_| "COMIC_READ_FAILED")?.len();
+    if size > MAX_TEXT_BYTES {
+        return Err("COMIC_PAGE_LIMIT".into());
+    }
+    let mut chapters = Vec::new();
+    for (page_index, locator) in indexed {
+        if chapters.len() >= MAX_TXT_CHAPTERS {
+            break;
+        }
+        let blocks = read(file, locator, size)?;
+        for (block_index, block) in blocks.iter().enumerate() {
+            if chapters.len() >= MAX_TXT_CHAPTERS {
+                break;
+            }
+            if let EpubBlock::Text { text, .. } = block {
+                if is_chapter_heading(text) {
+                    chapters.push(BookNavigation {
+                        page_index: *page_index,
+                        title: text.trim().to_owned(),
+                        fragment: Some(format!("{TXT_BLOCK_FRAGMENT_PREFIX}{block_index}")),
+                    });
+                }
+            }
+        }
+    }
+    Ok(chapters)
+}
 fn codec(name: &str) -> AppResult<&'static Encoding> {
     match name {
         "UTF-8" => Ok(UTF_8),
@@ -173,5 +250,42 @@ mod tests {
             }
             assert_eq!(restored, text);
         }
+    }
+
+    #[test]
+    fn extracts_virtual_chapter_navigation_for_chinese_english_and_japanese_headings() {
+        let temp = tempfile::tempdir().unwrap();
+        let body = [
+            "序章 启程",
+            "清晨的雾气还没有散去。",
+            "第一章 遇见的起点",
+            "正文第一段内容，这是一个很普通的句子。",
+            "Chapter 2 The Turning Point",
+            "More prose here.",
+            "第03話 夜の終わりに",
+            "最后的段落。",
+        ]
+        .join("\n");
+        let path = temp.path().join("novel.txt");
+        std::fs::write(&path, &body).unwrap();
+        let pages = index(&path).unwrap();
+        let indexed: Vec<(i64, String)> = pages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i as i64, p.locator.clone()))
+            .collect();
+        let nav = navigation(&mut File::open(&path).unwrap(), &indexed).unwrap();
+        let titles: Vec<&str> = nav.iter().map(|item| item.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "序章 启程",
+                "第一章 遇见的起点",
+                "Chapter 2 The Turning Point",
+                "第03話 夜の終わりに",
+            ]
+        );
+        assert_eq!(nav[0].fragment.as_deref(), Some("txt-block-0"));
+        assert_eq!(nav[1].fragment.as_deref(), Some("txt-block-2"));
     }
 }

@@ -23,7 +23,7 @@ describe('Round 8 knowledge integration',()=>{
   const excerpt=document.querySelector('.search-hit .note-excerpt')!;
   expect(excerpt.textContent!.length).toBeLessThan(170);expect(excerpt.querySelector('mark')?.textContent).toBe('Blue');
   for(const [source,selector] of [['笔记','.knowledge-results > button'],['截图','.knowledge-results > button'],['作品','.search-hit']]){
-   fireEvent.click(screen.getByRole('combobox',{name:'全部来源'}));fireEvent.click(screen.getByRole('option',{name:source}));
+   fireEvent.click(screen.getByRole('tab',{name:new RegExp(`^${source}`)}));
    expect(screen.getByText('1 个结果')).toBeTruthy();expect(document.querySelectorAll(selector)).toHaveLength(1);
   }
  });

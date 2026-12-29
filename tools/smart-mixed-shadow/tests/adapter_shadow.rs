@@ -608,7 +608,7 @@ fn windows_verbatim_unc_and_literal_unicode_paths_are_lexically_scoped() {
 }
 #[test]
 fn missing_or_future_schema_fails_closed() {
-    for version in [0, if cfg!(feature = "production") { 39 } else { 25 }] {
+    for version in [0, if cfg!(feature = "production") { 41 } else { 25 }] {
         let (f, p) = factory("schema", LibraryKind::Comic, "FOLDER");
         if version == 0 {
             f.connection
@@ -644,6 +644,7 @@ fn current_workspace_schema_keeps_the_index_adapter_read_only() {
     let p = path("current-gallery-schema");
     let mut f = Factory::create_smart(&p, LibraryKind::Comic).unwrap();
     f.file_book("Example.cbz").unwrap();
+    f.file_book("Example2.cb7").unwrap();
     assert_eq!(
         f.connection
             .query_row(
@@ -652,14 +653,14 @@ fn current_workspace_schema_keeps_the_index_adapter_read_only() {
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-        38
+        40
     );
     let before = disk_digest(&p);
     let snapshot = ReadIndex::open(&p)
         .unwrap()
         .read(1, &ReadOptions::default())
         .unwrap();
-    assert_eq!(snapshot.source_id_map.len(), 1);
+    assert_eq!(snapshot.source_id_map.len(), 2);
     assert_eq!(disk_digest(&p), before);
 }
 #[test]

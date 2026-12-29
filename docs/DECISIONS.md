@@ -1,5 +1,15 @@
 # M²Shelf 长期决策
 
+## D98：PDF 皮肤本体隔离、schema 40 增量边界、本机字体枚举、CB7 只读与有界音频试听
+
+- **PDF 阅读皮肤默认与画布正文颜色解耦**：护眼皮肤切换默认仅调整阅读区背景与工具栏语义变量，禁止对漫画/画集 PDF 施加纸张叠色或暗色反相滤镜；仅当用户主动开启「适应页面配色」（默认 `false`）时才对纯文字白底 PDF 生效。
+- **schema 40 严格增量演进**：`0040_reader_highlights_and_playback_resume.sql` 仅追加应用侧 `book_highlights` 与 `media_playback_positions` 表（外键级联随书籍/媒体文件索引清理），不修改任何既有迁移，不向媒体源目录写入进度或批注；`collection_backup` 同步升至 schema 40 并保留 32–39 升级路径。
+- **字体仍坚持零内置原则**：电子书自定义字体通过 Windows GDI `EnumFontFamiliesExW` 动态枚举用户本机字体，绝不打包或随安装包分发任何 `.ttf` / `.otf` / `.ttc` 字体文件。
+- **TXT 分章不破坏既有稳定定位**：TXT 自动分章仅解析章回标题生成目录与索引视图，底层分页与书签/进度锚点仍严格绑定原有 8192 字节稳定原始分段，保证跨版本升级不漂移。
+- **外置播放器同步与 CD 试听安全边界**：mpv 续播与 MPC-HC / MPC-BE 进度读取仅作用于应用托管启动且校验过的媒体文件（MPC 仅限读取本机回环 `127.0.0.1:13579/variables.html`）；音频试听条严格限定为已索引 CDs/OST 音轨且受 80 MiB 大小上限、单快照可见性、Root 包含与 Windows 句柄路径检验保护，不引入内置视频播放器。
+- **CB7 只读边界**：`.cb7` 档案通过 `sevenz-rust2`（MSRV 兼容 0.20）按需内存解单页，绝不向磁盘临时目录解压整个归档，延续与 CBZ 相同的 64 MiB/页、10,000 页/本、20,000 条目/档案及路径/二进制魔数校验；普通 `.zip` 仍保持附件定位。
+- **Typora 协同与选题备料写边界**：`open_free_note_external` 严格限于已登记本地笔记根目录内的非重解析普通 `.md` 文件并经 Windows `ShellExecuteW("open", ...)` 移交系统关联软件（不硬编码扫描磁盘可执行程序）；`collect_topic_dossier` 为严格只读的单 SQLite 快照聚合（上限 30 部可见作品），生成备料 `.md` 仅允许写入已授权本地笔记文件夹或由用户显式选择的另存路径，绝不触碰媒体库/截图夹/项目夹原文件；口播语速偏好 `speechRateCpm`（150–450）存于既有独立 `m2shelf.freeNotes.reading.v1` 键，不侵入 `AppSettings` 完整快照。
+
 ## D97：大体积 PDF 按需 Seek 解析与离屏切片渲染边界
 
 - **禁止扫描或阅读阶段整本载入大体积 PDF**：`src-tauri/src/pdf_fast.rs` 对大于 2 MiB（`FAST_PDF_THRESHOLD_BYTES`）的 PDF 仅执行有界 `Seek` 遍历 xref、对象流、页树与 Outlines，索引上限 512 MiB，Range 读取每次最多 2 MiB 并沿用原有 Root、打开句柄与 revision 安全校验。

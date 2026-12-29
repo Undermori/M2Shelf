@@ -4,6 +4,7 @@ import {api} from '../lib/api';
 import {EpubIllustration} from './EpubIllustration';
 import { useI18n } from "../lib/i18n";
 import type {TextReaderSettings} from '../types/textReader';
+import type {BookHighlight} from '../types/comic';
 
 export type EpubRun = { text: string; bold?: boolean; italic?: boolean; superscript?: boolean; subscript?: boolean };
 export type EpubBlock = {kind:'anchor';id:string} | { kind: "text"; text: string; tag?: string; runs?: EpubRun[] } | { kind: "image"; data_url: string } | {kind:'imageReference';locator:string;size:number;crc32:number;width?:number;height?:number};
@@ -11,7 +12,7 @@ const tags = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pr
 export const isLocalBookImage = (value: string) => /^data:image\/(?:png|jpeg|gif|webp|avif|bmp);base64,/.test(value);
 
 /** Only application-selected text elements and validated local raster images reach React. */
-export function EpubContent({ blocks, zoom, height, settings, columnWidth, readingWidth, screen, source, onLayout,highlight }: { blocks: EpubBlock[]; zoom: number; height: number; settings?: TextReaderSettings; columnWidth?: number; readingWidth?: number; screen?: number; source?:{bookId:number;chapter:number;revision:string};onLayout?:()=>void;highlight?:{blockIndex:number;start:number;end:number;current?:boolean}[] }) {
+export function EpubContent({ blocks, zoom, height, settings, columnWidth, readingWidth, screen, source, onLayout,highlight,userHighlights,onClickHighlight }: { blocks: EpubBlock[]; zoom: number; height: number; settings?: TextReaderSettings; columnWidth?: number; readingWidth?: number; screen?: number; source?:{bookId:number;chapter:number;revision:string};onLayout?:()=>void;highlight?:{blockIndex:number;start:number;end:number;current?:boolean}[];userHighlights?:readonly BookHighlight[];onClickHighlight?:(highlight:BookHighlight,rect:DOMRect)=>void }) {
   const { t } = useI18n();
   const articleRef=useRef<HTMLElement>(null);
   const nodesRef=useRef(new Map<number,HTMLElement>());
@@ -170,16 +171,20 @@ export function EpubContent({ blocks, zoom, height, settings, columnWidth, readi
   const effectiveReadingWidth=readingWidth??columnWidth;
   const contentBlocks=blocks.filter(block=>block.kind!=='anchor');
   const illustrated = contentBlocks.length > 0 && contentBlocks.every(block => block.kind === "image"||block.kind==='imageReference');
-  const font = settings?.fontFamily === 'SERIF' ? '"Yu Mincho", "SimSun", Georgia, serif' : settings?.fontFamily === 'MONO' ? 'Consolas, "MS Gothic", monospace' : 'var(--font-ui)';
-  return <article ref={articleRef} className={`epub-chapter${illustrated ? " is-illustration" : ""}${settings ? ` text-content${paged ? ' is-paged' : ''}` : ''}`} style={{ fontSize: `${settings?.fontSize ?? 18 * zoom}px`, "--reading-height": `${height}px`, ...(settings ? {fontFamily: font, fontWeight: settings.fontWeight, fontStyle: settings.italic ? 'italic' : 'normal', textAlign: settings.alignment, lineHeight: settings.lineHeight, letterSpacing: `${settings.letterSpacing}em`, wordSpacing: `${settings.wordSpacing}em`, '--paragraph-spacing': `${settings.paragraphSpacing}em`, height: paged ? height : undefined, columnWidth: paged ? columnWidth : undefined} : {}) } as React.CSSProperties}>
+  const fallbackFont = settings?.fontFamily === 'SERIF' ? '"Yu Mincho", "SimSun", Georgia, serif' : settings?.fontFamily === 'MONO' ? 'Consolas, "MS Gothic", monospace' : 'var(--font-ui)';
+  const safeCustomFont = settings?.customFontFamily?.trim().replace(/[;{}'"\\<>]/g, '');
+  const font = safeCustomFont ? `"${safeCustomFont}", ${fallbackFont}` : fallbackFont;
+  const verticalRl = settings?.writingMode === 'VERTICAL_RL' && !illustrated;
+  return <article ref={articleRef} onClick={event=>{if(!onClickHighlight||!userHighlights?.length)return;const sel=typeof window!=='undefined'?window.getSelection?.():null;if(sel&&!sel.isCollapsed)return;const mark=(event.target as HTMLElement|null)?.closest<HTMLElement>('mark.book-user-highlight[data-highlight-id]');if(!mark)return;const id=Number(mark.dataset.highlightId);const found=userHighlights.find(item=>item.id===id);if(!found)return;event.stopPropagation();onClickHighlight(found,mark.getBoundingClientRect());}} className={`epub-chapter${illustrated ? " is-illustration" : ""}${settings ? ` text-content${paged ? ' is-paged' : ''}${verticalRl ? ' is-vertical-rl' : ''}` : ''}`} style={{ fontSize: `${settings?.fontSize ?? 18 * zoom}px`, "--reading-height": `${height}px`, ...(settings ? {fontFamily: font, fontWeight: settings.fontWeight, fontStyle: settings.italic ? 'italic' : 'normal', textAlign: settings.alignment, lineHeight: settings.lineHeight, letterSpacing: `${settings.letterSpacing}em`, wordSpacing: `${settings.wordSpacing}em`, '--paragraph-spacing': `${settings.paragraphSpacing}em`, height: paged || verticalRl ? height : undefined, columnWidth: paged && !verticalRl ? columnWidth : undefined} : {}) } as React.CSSProperties}>
     {blocks.map((block, index) => {
       if(block.kind==='anchor')return <span key={index} data-book-anchor={block.id} data-book-block={index}/>;
       if(block.kind==='imageReference')return source?<div className="epub-image-block" data-book-block={index} key={index}><EpubIllustration cache={cache} index={index} intrinsicSize={block.width&&block.height?{width:block.width,height:block.height}:undefined} readingWidth={effectiveReadingWidth} readingHeight={height} paged={paged} failed={failedRef.current.has(index)} onRetry={retryImage} registerNode={registerNode}/></div>:null;
       if (block.kind === "image") return isLocalBookImage(block.data_url)
         ? <img data-book-block={index} key={index} src={block.data_url} alt={t("ebook.illustration")} onLoad={onLayout}/> : null;
       const tag = tags.has(block.tag ?? "") ? block.tag! : "p";
-      const ranges=highlight?.filter(h=>h.blockIndex===index)??[];
-      const marked=(text:string,base=0):ReactNode=>{if(!ranges.length)return text;const points=new Set([0,text.length]);for(const r of ranges){points.add(Math.max(0,Math.min(text.length,r.start-base)));points.add(Math.max(0,Math.min(text.length,r.end-base)));}const offsets=[...points].sort((a,b)=>a-b);return offsets.slice(0,-1).map((start,i)=>{const end=offsets[i+1],match=ranges.find(r=>r.start<base+end&&r.end>base+start);return match?<mark className={match.current?'book-search-current':'book-search-match'} key={start}>{text.slice(start,end)}</mark>:text.slice(start,end);});};
+      const searchRanges=highlight?.filter(h=>h.blockIndex===index)??[];
+      const savedRanges=(userHighlights??[]).filter(h=>h.blockIndex===index&&h.endOffset>h.startOffset).map(h=>({start:h.startOffset,end:h.endOffset,color:h.color,id:h.id}));
+      const marked=(text:string,base=0):ReactNode=>{if(!searchRanges.length&&!savedRanges.length)return text;const points=new Set([0,text.length]);for(const r of searchRanges){points.add(Math.max(0,Math.min(text.length,r.start-base)));points.add(Math.max(0,Math.min(text.length,r.end-base)));}for(const r of savedRanges){points.add(Math.max(0,Math.min(text.length,r.start-base)));points.add(Math.max(0,Math.min(text.length,r.end-base)));}const offsets=[...points].sort((a,b)=>a-b);return offsets.slice(0,-1).map((start,i)=>{const end=offsets[i+1];const sMatch=searchRanges.find(r=>r.start<base+end&&r.end>base+start);const uMatch=savedRanges.find(r=>r.start<base+end&&r.end>base+start);if(sMatch)return <mark className={sMatch.current?'book-search-current':'book-search-match'} key={start}>{text.slice(start,end)}</mark>;if(uMatch)return <mark className={`book-user-highlight hl-${uMatch.color}`} data-highlight-id={uMatch.id} key={start}>{text.slice(start,end)}</mark>;return text.slice(start,end);});};
       let runOffset=0;
       const content = block.runs?.length ? block.runs.map((run, key) => {
         let child: ReactNode = marked(run.text,runOffset);runOffset+=run.text.length;

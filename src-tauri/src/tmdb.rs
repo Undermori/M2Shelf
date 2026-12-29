@@ -2189,7 +2189,7 @@ mod tests {
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-            39
+            40
         );
         assert_eq!(
             c.query_row(
@@ -2448,7 +2448,7 @@ mod tests {
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-            39
+            40
         );
         assert!(c
             .prepare("PRAGMA foreign_key_check")

@@ -1,7 +1,7 @@
 import type {ComicBook} from '../types/comic';
 import type {ResourceFile} from '../types/media';
 
-const bookExtensions = new Set(['cbz', 'pdf', 'epub', 'txt', 'mobi', 'azw3']);
+const bookExtensions = new Set(['cbz', 'cb7', 'pdf', 'epub', 'txt', 'mobi', 'azw3']);
 const sourceKey = (path: string) => path.replaceAll('\\', '/').replace(/\/$/, '').toLowerCase();
 
 /** Presentation only: old attachment indexes stay readable without a rescan or fake book IDs. */

@@ -2,7 +2,7 @@ import {freeNoteIdentity} from './freeNoteSessions';
 import {isPresetReadingSkinId, type PresetReadingSkinId} from './readingSkins';
 
 export interface ReadingPosition {block: string; offset: number; scrollTop: number; heading: string;}
-export interface NoteTypography {fontSize: number; lineHeight: number; width: '720' | '920' | 'full'; skin: PresetReadingSkinId;}
+export interface NoteTypography {fontSize: number; lineHeight: number; width: '720' | '920' | 'full'; skin: PresetReadingSkinId; speechRateCpm?: number;}
 export interface FreeNotePreferences {
   typography: NoteTypography;
   pinned: string[];
@@ -11,7 +11,8 @@ export interface FreeNotePreferences {
   positions: Record<string, ReadingPosition>;
   sidebarCollapsed: boolean;
 }
-export const DEFAULT_NOTE_TYPOGRAPHY: NoteTypography = {fontSize: 16, lineHeight: 1.8, width: '720', skin: 'APP'};
+export const DEFAULT_SPEECH_RATE_CPM = 280;
+export const DEFAULT_NOTE_TYPOGRAPHY: NoteTypography = {fontSize: 16, lineHeight: 1.8, width: '720', skin: 'APP', speechRateCpm: DEFAULT_SPEECH_RATE_CPM};
 const KEY = 'm2shelf.freeNotes.reading.v1';
 export const FREE_NOTE_PREFERENCES_EVENT = 'm2shelf:note-reading-preferences';
 const empty = (): FreeNotePreferences => ({typography: {...DEFAULT_NOTE_TYPOGRAPHY}, pinned: [], recent: [], last: {}, positions: {}, sidebarCollapsed: false});
@@ -26,6 +27,9 @@ export function loadFreeNotePreferences(): FreeNotePreferences {
       if (typeof raw.typography.lineHeight === 'number' && Number.isFinite(raw.typography.lineHeight)) result.typography.lineHeight = Math.max(1.5, Math.min(2.2, raw.typography.lineHeight));
       if (raw.typography.width === '720' || raw.typography.width === '920' || raw.typography.width === 'full') result.typography.width = raw.typography.width;
       if (isPresetReadingSkinId(raw.typography.skin)) result.typography.skin = raw.typography.skin;
+      if (typeof raw.typography.speechRateCpm === 'number' && Number.isFinite(raw.typography.speechRateCpm)) {
+        result.typography.speechRateCpm = Math.max(150, Math.min(450, Math.round(raw.typography.speechRateCpm / 10) * 10));
+      }
     }
     if (typeof raw.sidebarCollapsed === 'boolean') result.sidebarCollapsed = raw.sidebarCollapsed;
     for (const field of ['pinned', 'recent'] as const) {

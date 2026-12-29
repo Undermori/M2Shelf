@@ -184,6 +184,16 @@ export function SearchPage({ sourceFilter,onSourceFilterChange,filters={}, onFil
   const visibleScreenshots = source === '' || source === 'screenshots' ? knowledge.screenshots : [];
   const visibleFiles = source === '' || source === 'files' ? (knowledge.starredFiles ?? []) : [];
   const visibleCount = visibleWorks.length + visibleNotes.length + visibleFreeNotes.length + visibleScreenshots.length + visibleFiles.length;
+  const totalAllCount = results.length + knowledge.notes.length + (knowledge.freeNotes?.length ?? 0) + knowledge.screenshots.length + (knowledge.starredFiles?.length ?? 0);
+  const showWorkFilters = source === '' || source === 'works';
+  const sourceTabs = [
+    {id: '', label: t('knowledge.all'), count: totalAllCount},
+    {id: 'works', label: t('knowledge.work'), count: results.length},
+    {id: 'notes', label: t('knowledge.note'), count: knowledge.notes.length},
+    {id: 'free-notes', label: v2.freeNotesTab, count: knowledge.freeNotes?.length ?? 0},
+    {id: 'screenshots', label: t('knowledge.screenshot'), count: knowledge.screenshots.length},
+    {id: 'files', label: v2.starredFileSource, count: knowledge.starredFiles?.length ?? 0},
+  ] as const;
 
   return (
     <section className="search-page">
@@ -200,14 +210,40 @@ export function SearchPage({ sourceFilter,onSourceFilterChange,filters={}, onFil
             {(rootId!=null||Object.values(filters).some(value=>value!==undefined))&&<button className="button ghost search-clear-filters" type="button" onClick={()=>{onFiltersChange?.({});onRootChange?.(null);}}>{t('filters.clear')}</button>}
             <button className="button primary" disabled={(!query.trim()&&!filters.scanRootId) || loading} type="submit">{t("common.search")}</button>
         </form>
-        <div className="search-extra-filters search-five-filters">
-<Select aria-label={t('knowledge.all')} value={source} onChange={event=>setSource(event.target.value)}><option value="">{t('knowledge.all')}</option><option value="works">{t('knowledge.work')}</option><option value="notes">{t('knowledge.note')}</option><option value="free-notes">{v2.freeNotesTab}</option><option value="screenshots">{t('knowledge.screenshot')}</option><option value="files">{v2.starredFileSource}</option></Select>
-          <Select aria-label={t("search.scope")} value={rootId ?? "all"} onChange={event => onRootChange?.(event.target.value === "all" ? null : Number(event.target.value))}><option value="all">{t("search.allLibraries")}</option>{roots.map(root => <option key={root.id} value={root.id}>{root.displayName}</option>)}</Select>
-          <Select aria-label={t('filters.media')} value={filters.mediaKind??''} onChange={e=>changeFilter('mediaKind',e.target.value)}><option value="">{t('filters.media')}</option>{(['ANIMATION','LIVE_ACTION','COMIC','EBOOK','DOUJIN','ARTBOOK'] as const).map(kind=><option key={kind} value={kind}>{t(({ANIMATION:'comic.animation',LIVE_ACTION:'library.liveAction',COMIC:'comic.name',EBOOK:'ebook.name',DOUJIN:'doujin.name',ARTBOOK:'artbook.name'} as const)[kind])}</option>)}</Select>
-          <Select aria-label={t('filters.binding')} value={filters.binding??''} onChange={e=>changeFilter('binding',e.target.value)}><option value="">{t('filters.binding')}</option><option value="bound">{t('filters.bound')}</option><option value="unbound">{t('filters.unbound')}</option></Select>
-          <Select aria-label={t('state.filter')} value={filters.collectionStatus??''} onChange={e=>changeFilter('collectionStatus',e.target.value)}><option value="">{t('state.all')}</option><option value="UNSET">{t('state.unset')}</option>{(['WANT','IN_PROGRESS','COMPLETED','PAUSED','DROPPED'] as const).map(state=><option key={state} value={state}>{t(state==='WANT'?'state.want':`state.${state}`)}</option>)}</Select>
-          <Select aria-label={t('filters.extension')} value={filters.extension??''} onChange={e=>changeFilter('extension',e.target.value)}><option value="">{t('filters.extension')}</option>{extensions.map(ext=><option key={ext} value={ext}>{ext}</option>)}</Select>
+        <div className="media-kind-tabs search-source-tabs" role="tablist" aria-label={t('knowledge.all')}>
+          {sourceTabs.map((tab, index, items) => (
+            <button
+              key={tab.id || 'all'}
+              type="button"
+              role="tab"
+              aria-selected={source === tab.id}
+              tabIndex={source === tab.id ? 0 : -1}
+              onClick={() => setSource(tab.id)}
+              onKeyDown={event => {
+                if (event.defaultPrevented || event.nativeEvent.isComposing || event.ctrlKey || event.altKey || event.metaKey) return;
+                const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : event.key === 'ArrowRight' ? (index + 1) % items.length : event.key === 'ArrowLeft' ? (index + items.length - 1) % items.length : -1;
+                const target = event.currentTarget.parentElement?.children[next] as HTMLElement | undefined;
+                if (next < 0 || next === index || !target) return;
+                event.preventDefault();
+                setSource(items[next].id);
+                target.focus();
+                target.scrollIntoView?.({block: 'nearest', inline: 'nearest'});
+              }}
+            >
+              {tab.label}
+              {searched && !loading && tab.count > 0 && <span>{tab.count}</span>}
+            </button>
+          ))}
         </div>
+        {showWorkFilters && (
+          <div className="search-extra-filters search-five-filters">
+            <Select aria-label={t("search.scope")} value={rootId ?? "all"} onChange={event => onRootChange?.(event.target.value === "all" ? null : Number(event.target.value))}><option value="all">{t("search.allLibraries")}</option>{roots.map(root => <option key={root.id} value={root.id}>{root.displayName}</option>)}</Select>
+            <Select aria-label={t('filters.media')} value={filters.mediaKind??''} onChange={e=>changeFilter('mediaKind',e.target.value)}><option value="">{t('filters.media')}</option>{(['ANIMATION','LIVE_ACTION','COMIC','EBOOK','DOUJIN','ARTBOOK'] as const).map(kind=><option key={kind} value={kind}>{t(({ANIMATION:'comic.animation',LIVE_ACTION:'library.liveAction',COMIC:'comic.name',EBOOK:'ebook.name',DOUJIN:'doujin.name',ARTBOOK:'artbook.name'} as const)[kind])}</option>)}</Select>
+            <Select aria-label={t('filters.binding')} value={filters.binding??''} onChange={e=>changeFilter('binding',e.target.value)}><option value="">{t('filters.binding')}</option><option value="bound">{t('filters.bound')}</option><option value="unbound">{t('filters.unbound')}</option></Select>
+            <Select aria-label={t('state.filter')} value={filters.collectionStatus??''} onChange={e=>changeFilter('collectionStatus',e.target.value)}><option value="">{t('state.all')}</option><option value="UNSET">{t('state.unset')}</option>{(['WANT','IN_PROGRESS','COMPLETED','PAUSED','DROPPED'] as const).map(state=><option key={state} value={state}>{t(state==='WANT'?'state.want':`state.${state}`)}</option>)}</Select>
+            <Select aria-label={t('filters.extension')} value={filters.extension??''} onChange={e=>changeFilter('extension',e.target.value)}><option value="">{t('filters.extension')}</option>{extensions.map(ext=><option key={ext} value={ext}>{ext}</option>)}</Select>
+          </div>
+        )}
         {filters.scanRootId&&<div className="search-added-context" role="status">{t('delta.newResults')}</div>}
 
       </header>

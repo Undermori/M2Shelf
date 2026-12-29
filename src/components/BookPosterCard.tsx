@@ -25,7 +25,10 @@ function BookSummary({sources,count}:{sources:ComicBook[];count:number}) {
  return <small className="card-summary" title={label||undefined}>{label&&<>{label}<span aria-hidden="true"> · </span></>}{t('comic.books',{count})}</small>;
 }
 export function BookPosterCard({book,books,node,title,count,series,root,viewMode,revision,onOpen,onMenu,editMode=false,selected=false,onSelect,watchedAt}:{book:ComicBook;books?:ComicBook[];node?:MediaNode;title:string;count:number;series:boolean;root:Pick<LibraryRoot,'mediaKind'>;viewMode:ViewMode;revision:number;onOpen:()=>void;onMenu:(event:React.MouseEvent)=>void;editMode?:boolean;selected?:boolean;onSelect?:()=>void;watchedAt?:string}) {
- const {t}=useI18n();const sources=books??(count===1?[book]:[]);const badge=t('comic.badge',{media:t(root.mediaKind==='EBOOK'?'ebook.name':root.mediaKind==='DOUJIN'?'doujin.name':root.mediaKind==='ARTBOOK'?'artbook.name':'comic.name'),structure:t(series?'card.systemSeries':'card.systemWork')});
+ const {t}=useI18n();const sources=books??(count===1?[book]:[]);
+ const isVideoFamily=root.mediaKind==='ANIMATION'||root.mediaKind==='LIVE_ACTION'||root.mediaKind==='VIDEO';
+ const mediaKey=root.mediaKind==='EBOOK'?'ebook.name':root.mediaKind==='DOUJIN'?'doujin.name':root.mediaKind==='ARTBOOK'?'artbook.name':root.mediaKind==='ANIMATION'?'comic.animation':root.mediaKind==='LIVE_ACTION'?'library.liveAction':root.mediaKind==='VIDEO'?'comic.unboundVideo':'comic.name';
+ const badge=t('comic.badge',{media:t(mediaKey),structure:t(isVideoFamily?'card.systemOtherResources':series?'card.systemSeries':'card.systemWork')});
  return <article className={`media-card media-card-${viewMode}${watchedAt?' has-watch-time':''}${editMode?' is-edit-mode':''}${selected?' is-selected':''}`} onContextMenu={event=>{event.preventDefault();onMenu(event);}}>
   <button className="media-card-open" type="button" disabled={editMode&&!onSelect} aria-pressed={editMode?selected:undefined} onClick={()=>editMode?onSelect?.():onOpen()}>
    <span className={`cover-frame${series?' is-container':''}`}><BookPosterCover book={book} node={node} revision={revision} title={title}/>{viewMode==='grid'&&<span className="type-pill system-tag" title={badge}>{badge}</span>}{editMode&&<span aria-hidden="true" className="selection-indicator"><Icon name={selected?'check':'plus'}/></span>}</span>

@@ -23,7 +23,7 @@ import {RecentActivityStore} from './lib/recentActivity';
 import {ScrollCommitBoundary} from './components/ScrollCommitBoundary';
 import type { AllResourcesResult, AppBootstrap, AppSettings, AppTheme, BatchMutationResult, BrowseResult, CollectionSort, CollectionSortPreferences, CollectionSortScope, DetailViewState, FavoriteFolder, LibraryRecognitionMode, LibraryRoot, MediaFile, MediaNode, MetadataBinding, NodeDetail, ResourceFile, ScanProgress, SearchHit, UpdateCheckResult, UpdateDownloadStatus, UpdateRecoveryNotice, ViewMode } from "./types/media";
 import { api, isScanBusyError, isStaleWorkError, isUnavailableNodeError, chooseDirectory, desktopAvailable, onScanFinished, onScanProgress } from "./lib/api";
-import { canBindBangumi, errorMessage } from "./lib/format";
+import { canBindBangumi, errorMessage, nodeDisplayTitle } from "./lib/format";
 import { SettingsSaveError, useAppSettings } from "./lib/settingsStore";
 import { SourceChoiceDialog } from "./components/SourceChoiceDialog";
 import { BangumiModal } from "./components/BangumiModal";
@@ -44,6 +44,8 @@ import { ScanBanner } from "./components/ScanBanner";
 import { Sidebar, type AppPage } from "./components/Sidebar";
 import { TagManagerDialog } from "./components/TagManagerDialog";
 import { ToastStack, type ToastKind, type ToastMessage } from "./components/Toast";
+import { MiniAudioPlayer } from "./components/MiniAudioPlayer";
+import { extractWikiLinks } from "./lib/markdownDoc";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateDialog } from "./components/UpdateDialog";
 import { UpdateRecoveryDialog } from "./components/UpdateRecoveryDialog";
@@ -1632,6 +1634,87 @@ function App() {
     }
   }, [deferNoteNavigation, captureNavigation, invalidateFavoritesLoads, queueScroll, rememberNavigation, toast]);
 
+  useEffect(() => {
+    let wikiGen = 0;
+    let timestampGen = 0;
+    const onWikiLink = (event: Event) => {
+      const target = (event as CustomEvent<{ target?: string }>).detail?.target?.trim();
+      if (!target) return;
+      const token = ++wikiGen;
+      void (async () => {
+        try {
+          const hits = await api.search(target);
+          if (token !== wikiGen) return;
+          const lower = target.toLocaleLowerCase(language);
+          const exact = hits.find(
+            h => h.kind === 'NODE' && (nodeDisplayTitle(h.node, language).toLocaleLowerCase(language) === lower || h.node.displayName.toLocaleLowerCase(language) === lower || h.node.folderName.toLocaleLowerCase(language) === lower),
+          );
+          const picked = exact ?? hits.find(h => h.kind === 'NODE') ?? hits[0];
+          if (picked?.node) {
+            await openNode(picked.node);
+          } else {
+            toast(t('note.wikiLinkNotFound', { title: target }), 'info');
+          }
+        } catch (error) {
+          if (token === wikiGen) toast(errorMessage(error), 'error');
+        }
+      })();
+    };
+    const onTimestamp = (event: Event) => {
+      const payload = (event as CustomEvent<{ seconds?: number; nodeId?: number | null; body?: string }>).detail;
+      const seconds = payload?.seconds;
+      if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return;
+      const token = ++timestampGen;
+      void (async () => {
+        try {
+          let targetNodeId = payload?.nodeId ?? null;
+          if (!targetNodeId && payload?.body) {
+            const links = extractWikiLinks(payload.body);
+            for (const title of links) {
+              const hits = await api.search(title);
+              if (token !== timestampGen) return;
+              const found = hits.find(h => h.kind === 'NODE' && (h.node.totalVideoCount ?? 0) > 0);
+              if (found) {
+                targetNodeId = found.node.id;
+                break;
+              }
+            }
+          }
+          if (!targetNodeId && detail?.node && (detail.mediaFiles.length > 0 || (detail.nestedMediaFiles?.length ?? 0) > 0)) {
+            targetNodeId = detail.node.id;
+          }
+          if (!targetNodeId) {
+            toast(t('note.timestampNoVideo'), 'info');
+            return;
+          }
+          const loaded = detail?.node.id === targetNodeId ? detail : await api.nodeDetail(targetNodeId);
+          if (token !== timestampGen) return;
+          const sections = new Map(loaded.videoSections?.map(entry => [entry.fileId, entry.section]));
+          const allFiles = [
+            ...loaded.mediaFiles,
+            ...(loaded.nestedMediaFiles?.map(entry => entry.file) ?? []),
+          ];
+          const firstFile = allFiles.find(file => (sections.get(file.id) ?? 'MAIN') === 'MAIN') ?? allFiles[0];
+          if (!firstFile) {
+            toast(t('note.timestampNoVideo'), 'info');
+            return;
+          }
+          await api.playMedia(firstFile.id, seconds);
+        } catch (error) {
+          if (token === timestampGen) toast(errorMessage(error), 'error');
+        }
+      })();
+    };
+    window.addEventListener('m2shelf:open-wikilink', onWikiLink);
+    window.addEventListener('m2shelf:jump-timestamp', onTimestamp);
+    return () => {
+      wikiGen++;
+      timestampGen++;
+      window.removeEventListener('m2shelf:open-wikilink', onWikiLink);
+      window.removeEventListener('m2shelf:jump-timestamp', onTimestamp);
+    };
+  }, [detail, language, openNode, t, toast]);
+
   const openBreadcrumb = useCallback(async (nodeId: number, recordHistory = true) => {
     const returnSnapshot = recordHistory ? captureNavigation() : null;
     const requestGeneration = ++navigationGeneration.current;
@@ -2402,7 +2485,7 @@ function App() {
   <LibraryRecognitionModeDialog suspended={pathDialogOpen} onEditPath={()=>{setPathDialogContext(pendingRootAdd);setPathDialogOpen(true);}} path={pendingRootAdd?.path ?? null} busy={rootAddBusy} onChoose={(mode,kind,autoBangumi,strategy) => void confirmRootRecognitionMode(mode,kind,autoBangumi,strategy)} onClose={() => { if (!rootAddBusy) {setPendingRootAdd(null);setFolderQueue([]);} }} />{pendingRootAdd&&folderQueue.length>0&&<div className="folder-queue-status" role="status">{t("drop.remaining",{count:folderQueue.length})}<button className="button ghost" type="button" onClick={()=>setFolderQueue([])}>{t("drop.cancel")}</button></div>}</>;
 
   if (showOnboarding) return <>{titlebar}<OnboardingPage onComplete={finishOnboarding} onError={(message) => toast(message, "error")} />{rootModeUi}{updateUi}<ToastStack toasts={toasts} onDismiss={(id) => setToasts((items) => items.filter((item) => item.id !== id))} /></>;
-  if(readerBookId!==null)return <>{titlebar}<div className="reader-session"><NavigationStage animateInitial className="reader-stage" direction={navDirection} navigationKey={`reader:${readerBookId}`}><Suspense fallback={<LoadingState label={t("comic.loading")}/>}><ComicReaderPage key={readerBookId} bookId={readerBookId} readingList={readerBookList} preferences={readerPreferences} onNextBook={(book,preferences)=>{setReaderPreferences(preferences);setReaderBookId(book.id);}} onBack={readerBack} onProgress={readerProgress} onMenuActions={setReaderMenuActions}/></Suspense></NavigationStage></div><ToastStack toasts={toasts} onDismiss={id=>setToasts(items=>items.filter(item=>item.id!==id))}/></>;
+  if(readerBookId!==null)return <>{titlebar}<div className="reader-session"><NavigationStage animateInitial className="reader-stage" direction={navDirection} navigationKey={`reader:${readerBookId}`}><Suspense fallback={<LoadingState label={t("comic.loading")}/>}><ComicReaderPage key={readerBookId} bookId={readerBookId} readingList={readerBookList} preferences={readerPreferences} onNextBook={(book,preferences)=>{setReaderPreferences(preferences);setReaderBookId(book.id);}} onBack={readerBack} onProgress={readerProgress} onMenuActions={setReaderMenuActions}/></Suspense></NavigationStage><MiniAudioPlayer compact /></div><ToastStack toasts={toasts} onDismiss={id=>setToasts(items=>items.filter(item=>item.id!==id))}/></>;
 
   return (
     <>{titlebar}<CommandPalette enabled={initialized&&!showOnboarding&&!rootAddBusy&&!dialogBusy&&!matchBusy&&!favoriteBusy&&updateDownloadStatus.phase!=="APPLYING"} actions={quickActions} onHit={hit=>hit.comicBook?openComic(hit.comicBook):void openNode(hit.node)}/><div className={`app-shell${noteFocused && page === "organize" ? " is-note-focused" : ""}`}>
@@ -2424,6 +2507,7 @@ function App() {
           {visitedSettings.current && <div hidden={page!=="settings"}><SettingsPage active={page==='settings'} onScanAdded={rootId=>{openSearch("",rootId);setSearchFilters({scanRootId:rootId});}} aboutRequest={aboutRequest} onRootPolicy={async(root,enabled)=>{try{const updated=await api.setRootAutoBangumi(root.id,enabled);setRoots(current=>current.map(item=>item.id===root.id?{...item,autoBangumi:updated.autoBangumi}:item));toast(t('library.policySaved'),'success');}catch(error){toast(errorMessage(error),'error');}}} onIgnoreScanWarnings={root=>{void api.setLibraryScanWarningsIgnored(root.id,!root.scanHealth?.warningsIgnored).then(()=>loadRoots()).catch(e=>toast(errorMessage(e),'error'));}} onHiddenNodes={() => setHiddenNodesOpen(true)} roots={roots} bootstrap={bootstrap} onAddRoot={() => void addRoot()} onRemoveRoot={removeRoot} onScanRoot={(root) => void startScan(root.id)} updateDownloadStatus={updateDownloadStatus} onCheckForUpdate={() => { if (updateCheckResult?.update && updateDownloadStatus.phase !== "CHECKING" && updateDownloadStatus.phase !== "DOWNLOADING" && updateDownloadStatus.phase !== "APPLYING") { setUpdateDialogOpen(true); setUpdateInstallRequest(0); } else { void checkForUpdate(true); } }} onError={(message) => toast(message, "error")} onSuccess={(message) => toast(message, "success")} /></div>}
           </NavigationStage>
         </div>
+        <MiniAudioPlayer />
       </main>
       </ScrollCommitBoundary>
 

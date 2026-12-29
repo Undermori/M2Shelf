@@ -91,7 +91,7 @@ describe('Round 11 gallery autosave and ordering',()=>{
   expect(starButton.querySelector('svg')).not.toBeNull();
   expect(screen.getByRole('button',{name:'仅看星标'}).querySelector('svg')).not.toBeNull();
   fireEvent.click(starButton);
-  expect(screen.getByRole('button',{name:'导入截图文件夹'})).toHaveProperty('disabled',false);
+  expect(screen.getByRole('button',{name:'添加截图文件夹'})).toHaveProperty('disabled',false);
   expect(screen.getByRole('combobox',{name:'排序方式'})).toHaveProperty('disabled',false);
   await act(async()=>finishStar({...image(1),starred:true,revision:'r1-starred'}));
   fireEvent.click(screen.getByRole('button',{name:'Round11 2.png'}));

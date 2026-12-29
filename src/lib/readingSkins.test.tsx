@@ -7,8 +7,10 @@ import {DEFAULT_NOTE_TYPOGRAPHY, loadFreeNotePreferences, saveFreeNotePreference
 import {
   PRESET_READING_SKIN_ORDER,
   READING_SKIN_PRESETS,
+  loadPdfPageColorAdapt,
   loadPdfReaderSkin,
   readingSkinCssVars,
+  savePdfPageColorAdapt,
   savePdfReaderSkin,
 } from './readingSkins';
 
@@ -50,6 +52,11 @@ describe('reading skin presets and preferences', () => {
     expect(loadPdfReaderSkin()).toBe('ORIGINAL');
     savePdfReaderSkin('DUSK');
     expect(loadPdfReaderSkin()).toBe('DUSK');
+    expect(loadPdfPageColorAdapt()).toBe(false);
+    savePdfPageColorAdapt(true);
+    expect(loadPdfPageColorAdapt()).toBe(true);
+    savePdfPageColorAdapt(false);
+    expect(loadPdfPageColorAdapt()).toBe(false);
   });
 
   it('keeps NoteTypographyControls skin-free and preserves the selected skin on typography reset', () => {

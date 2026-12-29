@@ -25,7 +25,7 @@
 .media-card-list .card-menu:hover,
 .media-card-list .card-menu:focus-visible { color: var(--text-strong); background: var(--surface-hover); }
 
-.favorite-folder-open { padding: 16px 80px 16px 0; gap: 4px 12px; min-height: 88px; }
+.favorite-folder-open { padding: 14px 76px 14px 14px; gap: 4px 12px; min-height: 68px; }
 .favorite-folder-open > span { align-self: center; }
 .favorite-folder-open strong { min-width: 0; }
 .favorites-page > .page-toolbar .toolbar-actions .button,
@@ -62,7 +62,7 @@
 .settings-page .settings-header h1 { font-size: var(--page-title-size); line-height: 1.3; }
 :is(.browse-page, .organize-page) > .page-content,
 .search-page > .search-content { padding-inline: var(--page-gutter); }
-.settings-page .settings-header { padding: 24px var(--page-gutter); }
+.settings-page .settings-header { padding: 24px var(--page-gutter) 14px; }
 .settings-page .settings-layout { padding-inline: var(--page-gutter); }
 .page-heading-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 12px; }
 .page-heading-title > h1 { min-width: 0; overflow-wrap: anywhere; }
@@ -76,7 +76,7 @@
 }
 :is(.recently-watched-page, .organize-page) > .page-toolbar .button.secondary:hover:not(:disabled) { background: var(--surface-hover); }
 
-.detail-toolbar > .back-button { position: relative; align-self: center; height: auto; border-right: 0; padding-right: 14px; }
+.detail-toolbar > .back-button { position: relative; align-self: center; flex: 0 0 auto; white-space: nowrap; height: auto; border-right: 0; padding-right: 14px; }
 .detail-toolbar > .back-button::after { content: ""; position: absolute; right: 0; top: calc(50% - 8px); width: 1px; height: 16px; background: var(--border-normal); }
 .detail-toolbar .breadcrumb [aria-current="page"] { color: var(--text-normal); opacity: 1; }
 .detail-content > .content-section + .content-section { margin-top: 32px; }

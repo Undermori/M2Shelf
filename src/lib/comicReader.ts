@@ -3,10 +3,12 @@ import type { ComicPage } from '../types/comic';
 
 export type PageSize={width:number;height:number};
 export function isWide(size:PageSize|undefined,threshold=1.2):boolean{return !!size&&size.width/size.height>threshold;}
-/** Pair from the book's start so previous/next and restored positions use one stable order. */
-export function comicSpreads(count:number,double:boolean,wideAlone:boolean,sizes:ReadonlyMap<number,PageSize>):number[][]{
+/** Pair from the book's start (or after a solo cover page) so navigation stays deterministic. */
+export function comicSpreads(count:number,double:boolean,wideAlone:boolean,sizes:ReadonlyMap<number,PageSize>,coverPageAlone=false):number[][]{
   const spreads:number[][]=[];
-  for(let i=0;i<count;){
+  let i=0;
+  if(double&&coverPageAlone&&count>0){spreads.push([0]);i=1;}
+  for(;i<count;){
     if(!double||(wideAlone&&isWide(sizes.get(i)))){spreads.push([i++]);continue;}
     if(i+1<count&&!(wideAlone&&isWide(sizes.get(i+1)))){spreads.push([i,i+1]);i+=2;}else{spreads.push([i++]);}
   }

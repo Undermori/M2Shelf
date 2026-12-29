@@ -1,4 +1,6 @@
-import {useLayoutEffect,useRef,useSyncExternalStore} from 'react';
+import {useEffect,useLayoutEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react';
+import type {PDFDocumentProxy} from 'pdfjs-dist';
+import type {BookHighlight} from '../types/comic';
 import {
  makePdfTileKey,
  type PdfNaturalSize,
@@ -195,18 +197,145 @@ function PdfTileSlot({
  />;
 }
 
+interface PdfTextSpan {
+ text:string;
+ left:number;
+ top:number;
+ width:number;
+ height:number;
+}
+
+const pdfTextCache=new WeakMap<PDFDocumentProxy,Map<number,PdfTextSpan[]>>();
+
+function matchHighlightSpans(spans:PdfTextSpan[],hl:BookHighlight):PdfTextSpan[] {
+ const needle=hl.selectedText.trim().replace(/\s+/g,' ').toLowerCase();
+ if(!needle||!spans.length)return [];
+ let joined='';
+ const ranges:Array<{start:number;end:number;span:PdfTextSpan}>=[];
+ for(const span of spans){
+  const chunk=span.text.replace(/\s+/g,' ');
+  if(!chunk)continue;
+  if(joined.length>0&&!joined.endsWith(' ')&&!chunk.startsWith(' '))joined+=' ';
+  const start=joined.length;
+  joined+=chunk;
+  ranges.push({start,end:joined.length,span});
+ }
+ const found=joined.toLowerCase().indexOf(needle);
+ if(found>=0){
+  const foundEnd=found+needle.length;
+  return ranges.filter(r=>r.end>found&&r.start<foundEnd).map(r=>r.span);
+ }
+ const compactNeedle=needle.replace(/\s+/g,'');
+ let compact='';
+ const compactRanges:Array<{start:number;end:number;span:PdfTextSpan}>=[];
+ for(const span of spans){
+  const chunk=span.text.replace(/\s+/g,'');
+  if(!chunk)continue;
+  const start=compact.length;
+  compact+=chunk;
+  compactRanges.push({start,end:compact.length,span});
+ }
+ const compactFound=compact.toLowerCase().indexOf(compactNeedle);
+ if(compactFound<0)return [];
+ const compactEnd=compactFound+compactNeedle.length;
+ return compactRanges.filter(r=>r.end>compactFound&&r.start<compactEnd).map(r=>r.span);
+}
+
+function PdfTextOverlay({engine,doc,pageIndex,userHighlights,onClickHighlight}:{engine:PdfRenderEngine;doc:PDFDocumentProxy;pageIndex:number;userHighlights?:readonly BookHighlight[];onClickHighlight?:(hl:BookHighlight,rect:DOMRect)=>void}) {
+ const [spans,setSpans]=useState<PdfTextSpan[]>(()=>pdfTextCache.get(doc)?.get(pageIndex)??[]);
+ useEffect(()=>{
+  let active=true;
+  let byPage=pdfTextCache.get(doc);
+  if(!byPage){byPage=new Map();pdfTextCache.set(doc,byPage);}
+  const cached=byPage.get(pageIndex);
+  if(cached){setSpans(cached);return;}
+  setSpans([]);
+  let acquired=false;
+  void engine.pagePool.acquire(pageIndex).then(async page=>{
+   acquired=true;
+   try{
+    if(!active)return;
+    const content=await page.getTextContent();
+    if(!active)return;
+    const natural=page.getViewport({scale:1});
+    if(natural.width<=0||natural.height<=0)return;
+    const result:PdfTextSpan[]=[];
+    let totalChars=0;
+    for(const item of content.items){
+     if(!('str' in item)||!item.str)continue;
+     totalChars+=item.str.length;
+     if(totalChars>120_000||result.length>=4000)break;
+     const x=item.transform[4],y=item.transform[5];
+     const h=Math.max(Math.hypot(item.transform[2],item.transform[3])||item.height||10,8);
+     const w=Math.max(item.width||0,h*0.35);
+     const [x1,y1]=natural.convertToViewportPoint(x,y);
+     const [x2,y2]=natural.convertToViewportPoint(x+w,y+h);
+     result.push({
+      text:item.str,
+      left:(Math.min(x1,x2)/natural.width)*100,
+      top:(Math.min(y1,y2)/natural.height)*100,
+      width:(Math.abs(x2-x1)/natural.width)*100,
+      height:(Math.abs(y2-y1)/natural.height)*100,
+     });
+    }
+    byPage!.set(pageIndex,result);
+    if(active)setSpans(result);
+   }catch{
+    // Pure scanned PDFs or aborted ranges silently omit text overlay.
+   }finally{
+    if(acquired)engine.pagePool.release(pageIndex);
+   }
+  }).catch(()=>undefined);
+  return()=>{active=false;};
+ },[engine,doc,pageIndex]);
+ const highlightBoxes=useMemo(()=>{
+  if(!spans.length||!userHighlights?.length)return [];
+  const boxes:Array<{hl:BookHighlight;span:PdfTextSpan;key:string}>=[];
+  for(const hl of userHighlights){
+   const matched=matchHighlightSpans(spans,hl);
+   matched.forEach((span,i)=>boxes.push({hl,span,key:`${hl.id}-${i}`}));
+  }
+  return boxes;
+ },[spans,userHighlights]);
+ if(!spans.length)return null;
+ return <>
+  {highlightBoxes.length>0&&<div className="pdf-highlight-layer">
+   {highlightBoxes.map(({hl,span,key})=><button
+    key={key}
+    type="button"
+    className={`pdf-user-highlight hl-${hl.color}`}
+    aria-label={hl.selectedText}
+    style={{left:`${span.left}%`,top:`${span.top}%`,width:`${Math.max(0.5,span.width)}%`,height:`${Math.max(0.5,span.height)}%`}}
+    onClick={event=>{
+     const sel=typeof window!=='undefined'?window.getSelection?.():null;
+     if(sel&&!sel.isCollapsed)return;
+     event.stopPropagation();
+     onClickHighlight?.(hl,event.currentTarget.getBoundingClientRect());
+    }}
+   />)}
+  </div>}
+  <div className="pdf-text-layer" data-pdf-text-page={pageIndex}>{spans.map((span,idx)=><span key={idx} style={{left:`${span.left}%`,top:`${span.top}%`,width:`${Math.max(0.5,span.width)}%`,height:`${Math.max(0.5,span.height)}%`}}>{span.text}</span>)}</div>
+ </>;
+}
+
 export function PdfPageView({
  engine,
  metrics,
  paperTint,
  searchMarks,
  ariaLabel,
+ pdfDoc,
+ userHighlights,
+ onClickHighlight,
 }:{
  engine:PdfRenderEngine;
  metrics:PdfPageMetrics;
  paperTint:boolean;
  searchMarks?:readonly {rect?:readonly [number,number,number,number]}[];
  ariaLabel:string;
+ pdfDoc?:PDFDocumentProxy|null;
+ userHighlights?:readonly BookHighlight[];
+ onClickHighlight?:(hl:BookHighlight,rect:DOMRect)=>void;
 }){
  const tileCount=metrics.tiles.length;
  return <div
@@ -240,6 +369,7 @@ export function PdfPageView({
    </div>
   )}
   {paperTint&&<span className="pdf-paper-tint" aria-hidden="true"/>}
+  {pdfDoc&&<PdfTextOverlay engine={engine} doc={pdfDoc} pageIndex={metrics.pageIndex} userHighlights={userHighlights} onClickHighlight={onClickHighlight}/>}
   {searchMarks?.map((match,index)=>match.rect?(
    <span
     key={index}

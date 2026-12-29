@@ -3,6 +3,7 @@ import type {MediaFile,MediaNode,NodeDetail,ResourceFile,VideoSection} from '../
 import type {EpisodeWatchController} from './EpisodeWatchControl';
 import {MediaFileList} from './MediaFileList';
 import {OtherResourceList} from './OtherResourceList';
+import {CdsTrackPanel} from './CdsTrackPanel';
 import {useI18n} from '../lib/i18n';
 import {firstUnwatched,locateUnwatchedCopy} from '../lib/firstUnwatched';
 type Section=VideoSection;
@@ -10,6 +11,7 @@ const sections:Section[]=['MAIN','SPS','CDS','OTHER'];
 interface DetailVideoTabsProps {
  detail:NodeDetail;
  watch:EpisodeWatchController;
+ fallbackCoverUrl?:string|null;
  cdsFiles:ResourceFile[];
  cdsFolders:MediaNode[];
  spFiles?:ResourceFile[];
@@ -23,7 +25,7 @@ interface DetailVideoTabsProps {
  onOpenChild:(node:MediaNode)=>void;
  onMenu:(event:React.MouseEvent,node:MediaNode)=>void;
 }
-export function DetailVideoTabs({detail,watch,cdsFiles,cdsFolders,spFiles=[],spFolders=[],selectedSection,onSectionChange,onPlay,onReveal,onOpenResource,onRevealResource,onOpenChild,onMenu}:DetailVideoTabsProps) {
+export function DetailVideoTabs({detail,watch,fallbackCoverUrl,cdsFiles,cdsFolders,spFiles=[],spFolders=[],selectedSection,onSectionChange,onPlay,onReveal,onOpenResource,onRevealResource,onOpenChild,onMenu}:DetailVideoTabsProps) {
  const {t,language}=useI18n(),id=useId();const identity=`${detail.node.id}:${detail.node.workView===true}`;const [selection,setSelection]=useState<{identity:string;section:Section}>({identity,section:'MAIN'});const selected=selectedSection??(selection.identity===identity?selection.section:'MAIN');const setSelected=(section:Section)=>{setSelection({identity,section});onSectionChange?.(section);};
  const groups=useMemo(()=>{
  const classified=new Map(detail.videoSections?.map(e=>[e.fileId,e.section]));
@@ -62,6 +64,6 @@ export function DetailVideoTabs({detail,watch,cdsFiles,cdsFolders,spFiles=[],spF
  return <section className="content-section detail-video-section"><div className="video-tabs-heading"><div className="media-kind-tabs video-tabs" role="tablist" aria-label={t('video.sections')} onKeyDown={e=>{if(e.defaultPrevented||e.nativeEvent.isComposing||e.altKey||e.ctrlKey||e.metaKey||!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;const i=groups.findIndex(g=>g===active),next=e.key==='Home'?0:e.key==='End'?groups.length-1:(i+(e.key==='ArrowRight'?1:-1)+groups.length)%groups.length;const target=document.getElementById(`${id}-${groups[next].section}`);if(next===i||!target)return;e.preventDefault();e.stopPropagation();setSelected(groups[next].section);target.focus();target.scrollIntoView?.({block:'nearest',inline:'nearest'});}}>{groups.map(group=><button type="button" key={group.section} role="tab" id={`${id}-${group.section}`} aria-controls={`${id}-panel`} aria-selected={group===active} tabIndex={group===active?0:-1} onClick={()=>setSelected(group.section)}>{t(keys[group.section])}<span>{group.count}</span></button>)}</div>{firstUnwatchedId!==undefined&&<button type="button" className="button ghost locate-unwatched" disabled={watch.busy} onClick={()=>window.dispatchEvent(new CustomEvent('m2shelf-locate-video-file',{detail:{fileId:firstUnwatchedId}}))}>{locateUnwatchedCopy[language]}</button>}{active.rows.length>0&&<small>{t('detail.doubleClickReady')}</small>}</div><div className="video-tabs-panel" key={active.section} role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-${active.section}`}>
   {active.rows.length>0&&<MediaFileList watch={watch} {...fileProps} onPlay={onPlay} onReveal={onReveal}/>}
   {active.section==='SPS'&&(spFiles.length>0||spFolders.length>0)&&<OtherResourceList expandedFolderIds={detail.expandedFolderIds} files={spFiles} folders={spFolders} onOpenFile={onOpenResource} onRevealFile={onRevealResource} onOpenFolder={onOpenChild} onFolderMenu={onMenu}/>}
-  {active.section==='CDS'&&(cdsFiles.length>0||cdsFolders.length>0)&&<OtherResourceList expandedFolderIds={detail.expandedFolderIds} files={cdsFiles} folders={cdsFolders} onOpenFile={onOpenResource} onRevealFile={onRevealResource} onOpenFolder={onOpenChild} onFolderMenu={onMenu}/>}
+  {active.section==='CDS'&&(cdsFiles.length>0||cdsFolders.length>0)&&<CdsTrackPanel sourceLabel={detail.node.displayName} sourceRootPath={detail.node.absolutePath} fallbackCoverUrl={fallbackCoverUrl} expandedFolderIds={detail.expandedFolderIds} files={cdsFiles} folders={cdsFolders} onOpenFile={onOpenResource} onRevealFile={onRevealResource} onOpenFolder={onOpenChild} onFolderMenu={onMenu}/>}
  </div></section>;
 }

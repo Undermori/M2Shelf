@@ -1310,6 +1310,30 @@ pub fn reveal_note_for_root(
     reveal_note_in_root(&root, relative_path)
 }
 
+fn validate_external_note_in_root(root: &Path, relative_path: &str) -> AppResult<PathBuf> {
+    let normalized = relative_parts(relative_path, false)?.join("/");
+    if !normalized.to_ascii_lowercase().ends_with(".md") {
+        return Err("FREE_NOTE_INVALID_NAME".into());
+    }
+    safe_existing_path(root, &normalized, false)
+}
+
+fn open_note_external_in_root(root: &Path, relative_path: &str) -> AppResult<()> {
+    let path = validate_external_note_in_root(root, relative_path)?;
+    crate::player::open_with_default_application(Path::new(&crate::db::display_path(&path)))
+        .map_err(|_| "FREE_NOTE_IO".into())
+}
+
+pub fn open_note_external_for_root(
+    db: &Database,
+    app_dir: &Path,
+    expected_root_key: &str,
+    relative_path: &str,
+) -> AppResult<()> {
+    let (_, root) = resolve_root_by_key(db, app_dir, expected_root_key)?;
+    open_note_external_in_root(&root, relative_path)
+}
+
 fn percent_decode_utf8(raw: &str) -> AppResult<String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1847,5 +1871,20 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(get_directory(&db).unwrap(), None);
+    }
+
+    #[test]
+    fn external_note_open_validation_rejects_traversal_and_non_markdown() {
+        let (_temp, _db, _app, root) = notes_fixture();
+        let md = root.join("Draft.md");
+        let exe = root.join("tool.exe");
+        fs::write(&md, "# ok").unwrap();
+        fs::write(&exe, b"MZ").unwrap();
+
+        let canonical_root = fs::canonicalize(&root).unwrap();
+        assert!(validate_external_note_in_root(&canonical_root, "Draft.md").is_ok());
+        assert!(validate_external_note_in_root(&canonical_root, "tool.exe").is_err());
+        assert!(validate_external_note_in_root(&canonical_root, "../Draft.md").is_err());
+        assert!(validate_external_note_in_root(&canonical_root, "Missing.md").is_err());
     }
 }

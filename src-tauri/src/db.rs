@@ -67,6 +67,7 @@ impl Database {
         connection
             .execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")
             .map_err(db_error)?;
+        crate::cjk_search::register_sqlite_match(&connection).map_err(db_error)?;
         Ok(connection)
     }
 
@@ -259,6 +260,10 @@ impl Database {
             (
                 39_i64,
                 include_str!("../migrations/0039_workbench_studio_v2.sql"),
+            ),
+            (
+                40_i64,
+                include_str!("../migrations/0040_reader_highlights_and_playback_resume.sql"),
             ),
         ];
         let reclassification_needed: bool = connection
@@ -1012,7 +1017,6 @@ impl Database {
             &transaction,
             filters.collection_status.is_some(),
         )?;
-        let pattern = format!("%{}%", escape_like(query));
         let root_filter = root_id.unwrap_or(-1);
         let mut hits = Vec::new();
 
@@ -1021,38 +1025,30 @@ impl Database {
                 .prepare(&format!(
                     "{} WHERE n.node_type <> 'IGNORED' AND NOT EXISTS (SELECT 1 FROM library_roots hidden_root WHERE hidden_root.id=n.library_root_id AND n.parent_node_id IS NULL AND n.absolute_path=hidden_root.path COLLATE NOCASE)
                      AND (?2 < 0 OR n.library_root_id=?2)
-                     AND (n.display_name LIKE ?1 ESCAPE '\\' OR n.folder_name LIKE ?1 ESCAPE '\\'
-                          OR EXISTS (SELECT 1 FROM private_notes pn WHERE pn.node_id=n.id AND pn.body LIKE ?1 ESCAPE '\\')
-                          OR EXISTS (
-                              SELECT 1 FROM node_tags nt JOIN tags t ON t.id=nt.tag_id
-                              WHERE nt.node_id=n.id AND t.name LIKE ?1 ESCAPE '\\'
-                          )
-                          OR EXISTS (
-                              SELECT 1 FROM metadata_bindings b
-                              WHERE b.node_id=n.id AND b.provider='BANGUMI'
-                                AND (b.provider_title LIKE ?1 ESCAPE '\\'
-                                     OR b.provider_title_cn LIKE ?1 ESCAPE '\\'
-                                     OR b.provider_title_en LIKE ?1 ESCAPE '\\'
-                                     OR b.provider_title_ja LIKE ?1 ESCAPE '\\'
-                                     OR b.provider_title_ko LIKE ?1 ESCAPE '\\'
-                                     OR EXISTS (SELECT 1 FROM json_each(b.provider_aliases_json) alias WHERE alias.value LIKE ?1 ESCAPE '\\'))
-                          ))
+                     AND (?1 = '' OR m2_match(
+                         n.display_name || char(10) || n.folder_name
+                         || char(10) || COALESCE((SELECT pn.body FROM private_notes pn WHERE pn.node_id=n.id LIMIT 1), '')
+                         || char(10) || COALESCE((SELECT group_concat(t.name, char(10)) FROM node_tags nt JOIN tags t ON t.id=nt.tag_id WHERE nt.node_id=n.id), '')
+                         || char(10) || COALESCE((SELECT COALESCE(b.provider_title,'') || char(10) || COALESCE(b.provider_title_cn,'') || char(10) || COALESCE(b.provider_title_en,'') || char(10) || COALESCE(b.provider_title_ja,'') || char(10) || COALESCE(b.provider_title_ko,'') || char(10) || COALESCE((SELECT group_concat(alias.value, char(10)) FROM json_each(b.provider_aliases_json) alias), '') FROM metadata_bindings b WHERE b.node_id=n.id AND b.provider='BANGUMI' LIMIT 1), '')
+                         || char(10) || COALESCE((SELECT COALESCE(json_extract(tb.payload_json,'$.title'),'') || char(10) || COALESCE(json_extract(tb.payload_json,'$.originalTitle'),'') FROM tmdb_movie_bindings tb WHERE tb.node_id=n.id AND tb.active=1 LIMIT 1), ''),
+                         ?1
+                     ) = 1)
                      {} LIMIT 200",
                     node_select(), crate::search_filters::condition(false,false)
                 ))
                 .map_err(db_error)?;
             let rows = node_statement
-                .query_map(params![pattern, root_filter, filters_json], node_from_row)
+                .query_map(params![query, root_filter, filters_json], node_from_row)
                 .map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
             rows
         };
         let node_hit_ids = nodes.iter().map(|node| node.id).collect::<Vec<_>>();
-        let mut book_statement=transaction.prepare(&format!("{} JOIN nodes n ON n.id=b.node_id WHERE n.node_type<>'IGNORED' AND (?2<0 OR n.library_root_id=?2) AND (b.display_name LIKE ?1 ESCAPE '\\' OR EXISTS(SELECT 1 FROM private_notes pn WHERE pn.book_id=b.id AND pn.body LIKE ?1 ESCAPE '\\') OR json_extract(?3,'$.scanRootId') IS NOT NULL) {} LIMIT 200",crate::comics::book_select(),crate::search_filters::condition(true,false))).map_err(db_error)?;
+        let mut book_statement=transaction.prepare(&format!("{} JOIN nodes n ON n.id=b.node_id WHERE n.node_type<>'IGNORED' AND (?2<0 OR n.library_root_id=?2) AND (json_extract(?3,'$.scanRootId') IS NOT NULL OR m2_match(b.display_name || char(10) || COALESCE((SELECT pn.body FROM private_notes pn WHERE pn.book_id=b.id LIMIT 1), ''), ?1) = 1) {} LIMIT 200",crate::comics::book_select(),crate::search_filters::condition(true,false))).map_err(db_error)?;
         let books = book_statement
             .query_map(
-                params![pattern, root_filter, filters_json],
+                params![query, root_filter, filters_json],
                 crate::comics::book_from_row,
             )
             .map_err(db_error)?
@@ -1065,12 +1061,12 @@ impl Database {
                     "SELECT {} FROM media_files f
                      JOIN nodes n ON n.id=f.node_id
                      WHERE n.node_type <> 'IGNORED' AND (?2 < 0 OR n.library_root_id=?2)
-                     AND json_extract(?3,'$.scanRootId') IS NULL AND f.file_name LIKE ?1 ESCAPE '\\' {} LIMIT 200",
+                     AND json_extract(?3,'$.scanRootId') IS NULL AND m2_match(f.file_name, ?1) = 1 {} LIMIT 200",
                     media_columns("f"),crate::search_filters::condition(false,true)
                 ))
                 .map_err(db_error)?;
             let rows = file_statement
-                .query_map(params![pattern, root_filter, filters_json], media_from_row)
+                .query_map(params![query, root_filter, filters_json], media_from_row)
                 .map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
@@ -1152,7 +1148,7 @@ impl Database {
             } else {
                 (Some(hit.node.id), None)
             };
-            hit.note_excerpt=transaction.query_row("SELECT substr(body,MAX(1,instr(lower(body),lower(?3))-35),150) FROM private_notes WHERE (node_id=?1 OR book_id=?2) AND body LIKE ?4 ESCAPE '\\'",params![node,book,query,pattern],|r|r.get(0)).optional().map_err(db_error)?;
+            hit.note_excerpt=transaction.query_row("SELECT substr(body,MAX(1,instr(lower(body),lower(?3))-35),150) FROM private_notes WHERE (node_id=?1 OR book_id=?2) AND m2_match(body,?3)=1",params![node,book,query],|r|r.get(0)).optional().map_err(db_error)?;
         }
         hits.sort_by(|left, right| {
             natural_cmp(
@@ -4163,6 +4159,7 @@ fn provider_aliases_json(subject: &crate::models::BangumiSubject) -> String {
     serde_json::to_string(&aliases).unwrap_or_else(|_| "[]".into())
 }
 
+#[cfg(test)]
 fn escape_like(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -5393,7 +5390,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(versions, 39);
+        assert_eq!(versions, 40);
         connection
             .prepare("SELECT library_root_id,snapshot_json FROM library_scan_snapshots")
             .unwrap();

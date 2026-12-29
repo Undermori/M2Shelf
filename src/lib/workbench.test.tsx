@@ -39,6 +39,7 @@ describe('daily workbench',()=>{
   await gallery();await choose('全部截图文件夹','Frames (2)');fireEvent.change(screen.getByRole('searchbox',{name:'搜索文件名、笔记或标签'}),{target:{value:'blue'}});fireEvent.click(screen.getByRole('button',{name:'仅看星标'}));await choose('网格密度','紧凑网格');await waitFor(()=>expect(mocks.images).toHaveBeenLastCalledWith(expect.objectContaining({folderId:1,query:'blue',starredOnly:true})));
   const reads=mocks.images.mock.calls.length;fireEvent.click(screen.getByRole('tab',{name:'笔记'}));expect(screen.getByRole('heading',{name:'Animation 682'})).toBeTruthy();expect(screen.getByRole('searchbox',{name:'搜索作品或笔记'})).toHaveProperty('value','saved filter');expect(screen.getByRole('textbox',{name:'笔记'})).toHaveProperty('value','Draft retained between modes');
   fireEvent.click(screen.getByRole('tab',{name:'截图画廊'}));expect(screen.getByRole('searchbox',{name:'搜索文件名、笔记或标签'})).toHaveProperty('value','blue');expect(screen.getByRole('button',{name:'仅看星标'}).getAttribute('aria-pressed')).toBe('true');expect(screen.getByRole('combobox',{name:'全部截图文件夹'}).textContent).toContain('Frames');expect(screen.getByRole('combobox',{name:'网格密度'}).textContent).toContain('紧凑网格');expect(mocks.images).toHaveBeenCalledTimes(reads);
+  fireEvent.click(screen.getByRole('button',{name:'折叠侧栏'}));expect(screen.queryByRole('combobox',{name:'全部截图文件夹'})).toBeNull();expect(screen.getByRole('heading',{name:'Frames'})).toBeTruthy();expect(screen.getByRole('button',{name:'添加截图文件夹'})).toBeTruthy();
  });
  it('opens a note work in the gallery, clears conflicting filters and keeps an explicit clearable work filter',async()=>{
   mocks.notes.mockResolvedValue({items:[note(683)],total:1});mount();await screen.findByRole('heading',{name:'Animation 683'});await gallery();await choose('全部截图文件夹','Frames (2)');fireEvent.change(screen.getByRole('searchbox',{name:'搜索文件名、笔记或标签'}),{target:{value:'old query'}});fireEvent.click(screen.getByRole('button',{name:'仅看星标'}));
@@ -98,7 +99,7 @@ describe('daily workbench',()=>{
   expect(screen.getByText('Confirmed preview')).toBeTruthy();expect(screen.queryByText('Old snapshot')).toBeNull();
  });
  it('imports multiple folders and removal requires confirmation without filesystem deletion',async()=>{
-  mount();await gallery();fireEvent.click(screen.getByRole('button',{name:'导入截图文件夹'}));await waitFor(()=>expect(mocks.import).toHaveBeenCalledTimes(2));
+  mount();await gallery();expect(document.querySelector('.studio-gallery-toolbar .button.primary')).toBeNull();fireEvent.click(screen.getByRole('button',{name:'添加截图文件夹'}));await waitFor(()=>expect(mocks.import).toHaveBeenCalledTimes(2));
   await choose('全部截图文件夹','Frames (2)');fireEvent.click(screen.getByRole('button',{name:'移除截图夹'}));const dialog=screen.getByRole('dialog');expect(dialog.textContent).toContain('绝不删除磁盘图片');expect(mocks.remove).not.toHaveBeenCalled();fireEvent.click(within(dialog).getByRole('button',{name:'移除截图夹'}));await waitFor(()=>expect(mocks.remove).toHaveBeenCalledExactlyOnceWith(1));
  });
  it('allows editing, refreshing and removing any folder from the all-folders view',async()=>{
@@ -117,7 +118,7 @@ describe('daily workbench',()=>{
  });
  it('keeps successful imports visible when another folder fails and continues independent imports',async()=>{
   const cb=callbacks();mocks.import.mockRejectedValueOnce(new Error('Synthetic failure')).mockResolvedValueOnce(folder);mount(cb);await gallery();const reads=mocks.folders.mock.calls.length;
-  fireEvent.click(screen.getByRole('button',{name:'导入截图文件夹'}));await waitFor(()=>expect(mocks.import).toHaveBeenCalledTimes(2));await waitFor(()=>expect(mocks.folders.mock.calls.length).toBeGreaterThan(reads));expect(cb.onError).toHaveBeenCalledWith(expect.stringContaining('1 个截图夹未完成操作'));
+  fireEvent.click(screen.getByRole('button',{name:'添加截图文件夹'}));await waitFor(()=>expect(mocks.import).toHaveBeenCalledTimes(2));await waitFor(()=>expect(mocks.folders.mock.calls.length).toBeGreaterThan(reads));expect(cb.onError).toHaveBeenCalledWith(expect.stringContaining('1 个截图夹未完成操作'));
  });
  it('refreshes successfully processed folders even when a later folder fails',async()=>{
   const cb=callbacks();mocks.folders.mockResolvedValue([folder,{...folder,id:2,alias:'Second folder'}]);mocks.refresh.mockResolvedValueOnce(folder).mockRejectedValueOnce(new Error('Synthetic failure'));mount(cb);await gallery();const reads=mocks.images.mock.calls.length;

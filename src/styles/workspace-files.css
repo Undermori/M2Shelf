@@ -1,6 +1,6 @@
 .workspace-files{min-inline-size:0}
-.workspace-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.workspace-tools .studio-search{flex:1 1 220px;min-inline-size:180px;max-inline-size:none}
+.workspace-tools{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.workspace-tools .studio-search{flex:1 1 150px;min-inline-size:130px;max-inline-size:none}
 .workspace-tools .view-toggle{box-sizing:border-box;display:flex;align-items:center;height:var(--control-height);padding:3px;border:1px solid var(--border-normal);border-radius:var(--radius-control);background:var(--surface-muted);flex:none}
 .workspace-tools .view-toggle>button{display:grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:var(--radius-small);color:var(--text-muted);background:transparent;cursor:pointer}
 .workspace-tools .view-toggle>button.is-active{color:var(--text-strong);background:var(--surface-raised);box-shadow:none}
@@ -8,15 +8,15 @@
 .workspace-path-row{display:flex;align-items:center;gap:10px;padding-block:14px;min-inline-size:0}
 .workspace-path-row>button{flex:none}
 .workspace-path-row nav{flex:1;min-inline-size:0}
-.workspace-path-row ol{list-style:none;display:flex;flex-wrap:wrap;gap:5px 9px;align-items:center;padding:0;margin:0;font-size:13px;line-height:1.7}
-.workspace-path-row li{display:flex;align-items:center;gap:9px;min-inline-size:0;max-inline-size:100%}
-.workspace-path-row li+li::before{content:"/" / "";color:var(--text-faint)}
+.workspace-path-row ol{list-style:none;display:flex;flex-wrap:wrap;gap:4px 6px;align-items:center;padding:0;margin:0;font-size:13px;line-height:1.7}
+.workspace-path-row li{display:flex;align-items:center;gap:6px;min-inline-size:0;max-inline-size:100%}
+.workspace-path-row .breadcrumb-chevron{inline-size:9px;block-size:9px;color:var(--text-faint);flex:none}
 .workspace-path-row a{color:var(--text-muted);text-decoration:none;overflow-wrap:anywhere;min-inline-size:0}
 .workspace-path-row a:hover,.workspace-path-row a:focus-visible{text-decoration:underline}
 .workspace-path-row a[aria-current=page]{font-weight:600;color:var(--text-strong)}
 .workspace-path-row a:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px;position:relative;z-index:1}
-.workspace-filters{display:flex;gap:20px;align-items:stretch;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;padding:0;border-block-end:1px solid var(--border-subtle)}
-.workspace-filters button{position:relative;flex:0 0 auto;font:500 13.5px/1.35 var(--font-ui);min-block-size:40px;padding:8px 2px 10px;border:0;border-radius:0;background:transparent;color:var(--text-muted);cursor:pointer;white-space:nowrap}
+.workspace-filters{display:flex;gap:0 12px;align-items:stretch;flex-wrap:wrap;padding:0;border-block-end:1px solid var(--border-subtle)}
+.workspace-filters button{position:relative;flex:0 0 auto;font:500 13px/1.35 var(--font-ui);min-block-size:36px;padding:6px 2px 8px;border:0;border-radius:0;background:transparent;color:var(--text-muted);cursor:pointer;white-space:nowrap}
 .workspace-filters button:hover{color:var(--text-strong)}
 .workspace-filters button[aria-pressed=true]{color:var(--text-strong)}
 .workspace-filters button[aria-pressed=true]::after{content:"";position:absolute;inset:auto 0 0;border-block-end:2px solid var(--logo-red)}
@@ -35,7 +35,7 @@
 .workspace-thumbnail>img{display:block;inline-size:auto;block-size:auto;max-inline-size:100%;max-block-size:100%;object-fit:contain;min-inline-size:0;min-block-size:0;border-radius:var(--radius-control);box-shadow:0 1px 3px rgb(0 0 0 / 12%)}
 .workspace-entry-open,.workspace-row-name{user-select:none}
 .workspace-sort{display:flex;align-items:center;gap:6px;flex:none}
-.workspace-sort>.styled-select{min-inline-size:110px}
+.workspace-sort>.styled-select{min-inline-size:94px}
 .workspace-thumbnail>svg{inline-size:32px;block-size:32px}
 .workspace-thumbnail-error{position:absolute;inset:0;display:grid;place-content:center;padding:12px;text-align:center;background:var(--surface-muted);color:var(--text-muted);font-size:11px;line-height:1.6}
 .workspace-file-art>svg{inline-size:44px;block-size:44px}

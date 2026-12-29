@@ -145,7 +145,7 @@ pub(crate) fn suffix_format(path: &str) -> Option<Format> {
         match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
             "pdf" => Format::Pdf,
             "epub" => Format::Epub,
-            "cbz" => Format::Cbz,
+            "cbz" | "cb7" => Format::Cbz,
             "txt" => Format::Txt,
             "mobi" => Format::Mobi,
             "azw3" => Format::Azw3,
@@ -231,7 +231,7 @@ impl ReadIndex {
         let result = (|| {
             let tx = self.connection.transaction().map_err(sql_error)?;
             let version: i64 = tx.query_row("SELECT CASE WHEN COUNT(*)=MAX(version) AND MIN(version)=1 THEN MAX(version) ELSE -1 END FROM mediashelf_schema_migrations",[],|r|r.get(0)).map_err(sql_error)?;
-            if version != 24 && !(cfg!(feature = "production") && (25..=39).contains(&version)) {
+            if version != 24 && !(cfg!(feature = "production") && (25..=40).contains(&version)) {
                 return Err("UNSUPPORTED_SCHEMA_VERSION".into());
             }
             let mut budget = Budget { rows: 0, bytes: 0 };
@@ -391,7 +391,7 @@ impl ReadIndex {
                                 .trim_start_matches('.')
                                 .to_ascii_lowercase()
                                 .as_str(),
-                            "cbz" | "pdf" | "epub" | "txt" | "mobi" | "azw3"
+                            "cbz" | "cb7" | "pdf" | "epub" | "txt" | "mobi" | "azw3"
                         ),
                         extension,
                         resource_type: budget.text(r, 7)?,
@@ -513,8 +513,9 @@ impl ReadIndex {
                         s.document_format.as_deref()
                     }))
                     .or_else(|| {
+                        let lower = s.path.to_ascii_lowercase();
                         (s.source_kind == "ZIP_ARCHIVE"
-                            && s.path.to_ascii_lowercase().ends_with(".cbz"))
+                            && (lower.ends_with(".cbz") || lower.ends_with(".cb7")))
                         .then_some(Format::Cbz)
                     });
                 if s.resource_id.is_some() {

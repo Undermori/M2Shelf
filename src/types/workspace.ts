@@ -12,6 +12,7 @@ export interface WorkspaceFolder {
   target: CollectionTarget | null;
   nodeId: number | null;
   createdAt: string;
+  pinned?: boolean;
 }
 
 export interface WorkspaceEntry {

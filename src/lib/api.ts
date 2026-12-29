@@ -65,6 +65,13 @@ import {bookErrorKey} from './bookMessages';
 import type { ComicBook, ComicOpenResult, TextPosition } from '../types/comic';
 import type { LibraryMediaKind } from '../types/media';
 
+export interface PlaybackPositionItem {
+  mediaFileId: number;
+  positionSeconds: number;
+  durationSeconds: number;
+  updatedAt: string;
+}
+
 export class DesktopOnlyError extends Error {
   constructor() {
     super(translateActive("error.desktopOnly"));
@@ -287,6 +294,7 @@ export const api = {
   importWorkspaceFolder: (path:string) => call<WorkspaceFolder>('import_workspace_folder',{path}),
   updateWorkspaceFolder: (folderId:number,alias:string,note:string,target:CollectionTarget|null) => call<WorkspaceFolder>('update_workspace_folder',{folderId,alias,note,target}),
   removeWorkspaceFolder: (folderId:number) => call<void>('remove_workspace_folder',{folderId}),
+  setWorkspaceFolderPinned: (folderId:number,pinned:boolean) => call<WorkspaceFolder[]>('set_workspace_folder_pinned',{folderId,pinned}),
   workspaceEntries: (folderId:number,relativeDir:string,sortBy:WorkspaceSort='NAME',descending=false,recursive=false) => call<WorkspaceListing>('list_workspace_entries',{folderId,relativeDir,sortBy,descending,recursive}),
   workspaceVirtual: (mode:WorkspaceVirtualMode,query='',sortBy:WorkspaceSort='MODIFIED',descending=true) => call<WorkspaceEntry[]>('list_workspace_virtual',{mode,query,sortBy,descending}),
   updateWorkspaceFileMeta: (folderId:number,relativePath:string,starred:boolean,note:string,tags:string[],expectedMetaUpdatedAt:string|null=null) => call<WorkspaceFileMeta>('update_workspace_file_meta',{folderId,relativePath,starred,note,tags,expectedMetaUpdatedAt}),
@@ -337,6 +345,7 @@ export const api = {
   renameFreeNote: (relativePath:string,newTitle:string,expectedRootKey:string) => call<FreeNoteDocument>('rename_free_note',{relativePath,newTitle,expectedRootKey}),
   deleteFreeNote: (relativePath:string,expectedRevision:string,expectedRootKey:string) => call<void>('delete_free_note',{relativePath,expectedRevision,expectedRootKey}),
   revealFreeNote: (relativePath:string,expectedRootKey:string) => call<void>('reveal_free_note',{relativePath,expectedRootKey}),
+  openFreeNoteExternal: (relativePath:string,expectedRootKey:string) => call<void>('open_free_note_external',{relativePath,expectedRootKey}),
   readFreeNoteAsset: (relativePath:string,assetPath:string,expectedRootKey:string) => call<ArrayBuffer>('read_free_note_asset',{relativePath,assetPath,expectedRootKey}),
   readExternalMarkdownFile: (path:string) => call<FreeNoteDocument>('read_external_markdown_file',{path}),
   autoMatchScreenshots: (folderId:number|null) => call<import('../types/workbench').AutoMatchScreenshotsResult>('auto_match_screenshots',{folderId}),
@@ -403,16 +412,34 @@ export const api = {
   commitPdfCover:(ticket:string,pngBase64:string)=>call<boolean>('commit_pdf_cover',{ticket,pngBase64}),
   cancelPdfCover:(ticket:string)=>call<void>('cancel_pdf_cover',{ticket}),
   getBookCoverDataUrl: (comicBookId:number, expectedRevision:string, width=512) => call<string|null>('get_book_cover_data_url',{comicBookId,expectedRevision,width}),
-  playMedia: (mediaFileId: number) => call<void>("play_media", { mediaFileId }),
+  playMedia: (mediaFileId: number, startSeconds?: number) =>
+    call<void>("play_media", startSeconds !== undefined ? { mediaFileId, startSeconds } : { mediaFileId }),
+  listPlaybackPositions: (fileIds: number[]) =>
+    call<PlaybackPositionItem[]>("list_playback_positions", { fileIds }),
+  clearPlaybackPosition: (mediaFileId: number) =>
+    call<void>("clear_playback_position", { mediaFileId }),
   openInExplorer: (nodeId: number) => call<void>("open_node_in_explorer", { nodeId }),
   openMediaInExplorer: (mediaFileId: number) => call<void>("open_media_in_explorer", { mediaFileId }),
   openResourceFile: (resourceFileId: number) =>
     call<ComicBook|null>("open_resource_file", { resourceFileId }),
+  readAudioResource: (resourceFileId: number) =>
+    call<ArrayBuffer>("read_audio_resource", { resourceFileId }),
+  inspectAudioTrack: (input: import("./audioPlayer").AudioSourceInput) =>
+    call<import("./audioPlayer").AudioTrackMetadata>("inspect_audio_track", { input }),
+  resolveAudioCue: (input: import("./audioPlayer").AudioSourceInput) =>
+    call<import("./audioPlayer").ResolvedCueAlbum>("resolve_audio_cue", { input }),
   openResourceInExplorer: (resourceFileId: number) =>
     call<void>("open_resource_in_explorer", { resourceFileId }),
   getSettings: () => call<AppSettings>("get_settings").then(settings=>{observePosterCacheDirectory(settings.coverCacheDirectory);return settings;}),
   getTextReaderSettings: () => call<import("../types/textReader").TextReaderSettings>("get_text_reader_settings"),
   updateTextReaderSettings: (settings: import("../types/textReader").TextReaderSettings) => call<import("../types/textReader").TextReaderSettings>("update_text_reader_settings", {settings}),
+  listSystemFonts: () => call<string[]>("list_system_fonts"),
+  listBookHighlights: (bookId: number) =>
+    call<import("../types/comic").BookHighlight[]>("list_book_highlights", { bookId }),
+  addBookHighlight: (input: import("../types/comic").AddBookHighlightInput) =>
+    call<import("../types/comic").BookHighlight>("add_book_highlight", { input }),
+  removeBookHighlight: (bookId: number, revision: string, highlightId: number) =>
+    call<import("../types/comic").BookHighlight[]>("remove_book_highlight", { bookId, revision, highlightId }),
   updateSettings: (settings: AppSettings) => call<AppSettings>("update_settings", { settings }).then(saved=>{observePosterCacheDirectory(saved.coverCacheDirectory);return saved;}),
   getCollectionSortPreferences: () =>
     call<CollectionSortPreferences>("get_collection_sort_preferences"),

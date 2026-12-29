@@ -1,8 +1,11 @@
 mod alias_sync;
+mod audio_preview;
 mod auto_match;
 mod bangumi;
+mod book_highlights;
 mod cache;
 mod card_progress;
+mod cjk_search;
 mod collection;
 mod collection_backup;
 mod comic_reader;
@@ -130,7 +133,7 @@ pub fn run() {
             return;
         }
     };
-    let app = poster_resource::register(tauri::Builder::default())
+    let app = audio_preview::register(poster_resource::register(tauri::Builder::default()))
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             let app_data_dir = app
@@ -249,6 +252,9 @@ pub fn run() {
             commands::list_comic_bookmarks,
             commands::add_comic_bookmark,
             commands::remove_comic_bookmark,
+            commands::list_book_highlights,
+            commands::add_book_highlight,
+            commands::remove_book_highlight,
             commands::acknowledge_update_recovery_notice,
             commands::show_main_window,
             commands::list_library_roots,
@@ -295,6 +301,7 @@ pub fn run() {
             commands::import_workspace_folder,
             commands::update_workspace_folder,
             commands::remove_workspace_folder,
+            commands::set_workspace_folder_pinned,
             commands::list_workspace_entries,
             commands::list_workspace_virtual,
             commands::update_workspace_file_meta,
@@ -331,6 +338,7 @@ pub fn run() {
             commands::rename_free_note,
             commands::delete_free_note,
             commands::reveal_free_note,
+            commands::open_free_note_external,
             commands::read_free_note_asset,
             commands::read_external_markdown_file,
             commands::collection_statuses,
@@ -390,6 +398,7 @@ pub fn run() {
             commands::get_settings,
             commands::get_text_reader_settings,
             commands::update_text_reader_settings,
+            commands::list_system_fonts,
             commands::set_library_scan_warnings_ignored,
             commands::update_settings,
             commands::get_collection_sort_preferences,
@@ -402,9 +411,14 @@ pub fn run() {
             commands::tmdb_verify,
             commands::tmdb_delete_personal,
             commands::play_media,
+            commands::list_playback_positions,
+            commands::clear_playback_position,
             commands::open_node_in_explorer,
             commands::open_media_in_explorer,
             commands::open_resource_file,
+            commands::read_audio_resource,
+            commands::inspect_audio_track,
+            commands::resolve_audio_cue,
             commands::open_resource_in_explorer,
             commands::open_cover_cache_directory,
             commands::open_external_url,

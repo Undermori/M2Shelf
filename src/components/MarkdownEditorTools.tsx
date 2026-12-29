@@ -23,7 +23,7 @@ export function saveMarkdownMode(mode: 'edit' | 'split' | 'preview') {
   }
 }
 
-export type MarkdownFormatAction = 'heading' | 'bold' | 'italic' | 'strike' | 'list' | 'task' | 'quote' | 'code';
+export type MarkdownFormatAction = 'heading' | 'bold' | 'italic' | 'strike' | 'highlight' | 'comment' | 'list' | 'task' | 'quote' | 'code';
 
 export function applyMarkdownFormat(
   textarea: HTMLTextAreaElement | null,
@@ -65,6 +65,8 @@ export function applyMarkdownFormat(
   if (action === 'bold') wrap('**', '**', '');
   else if (action === 'italic') wrap('*', '*', '');
   else if (action === 'strike') wrap('~~', '~~', '');
+  else if (action === 'highlight') wrap('==', '==', '');
+  else if (action === 'comment') wrap('<!-- 待查：', ' -->', '');
   else if (action === 'code') {
     if (selected.includes('\n')) wrap('\n```\n', '\n```\n');
     else wrap('`', '`', '');
@@ -107,6 +109,11 @@ export function handleMarkdownKeyDown(
     if (key === 'i') {
       event.preventDefault();
       applyMarkdownFormat(textarea, body, 'italic', onChange);
+      return;
+    }
+    if (event.shiftKey && key === 'm') {
+      event.preventDefault();
+      applyMarkdownFormat(textarea, body, 'comment', onChange);
       return;
     }
   }
@@ -180,6 +187,8 @@ export function MarkdownFormatBar({
     {action: 'bold', label: 'B', title: v2.mdBold, styleClass: 'is-bold'},
     {action: 'italic', label: 'I', title: v2.mdItalic, styleClass: 'is-italic'},
     {action: 'strike', label: 'S', title: v2.mdStrike, styleClass: 'is-strike'},
+    {action: 'highlight', label: '==', title: v2.mdHighlight},
+    {action: 'comment', label: '<!--', title: v2.mdComment},
     {action: 'list', label: '•', title: v2.mdList},
     {action: 'task', label: '☑', title: v2.mdTask},
     {action: 'quote', label: '“', title: v2.mdQuote},

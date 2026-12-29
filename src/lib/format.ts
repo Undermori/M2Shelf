@@ -1,5 +1,6 @@
 import type { AppLanguage, CollectionSort, MediaNode, ResourceType } from "../types/media";
 import { getActiveLanguage, translate, translateActive } from "./i18n";
+import { matchesMultiTermCjk } from "./cjkMatch";
 
 const naturalCollators = new Map<AppLanguage, Intl.Collator>();
 
@@ -195,11 +196,25 @@ export function formatRelativeTime(value: string, now = Date.now(), language: Ap
 }
 
 export function nodeMatchesQuery(node: MediaNode, query: string, language: AppLanguage): boolean {
-  const normalized = query.trim().normalize("NFKC").toLocaleLowerCase(language);
-  if (!normalized) return true;
+  if (!query.trim()) return true;
   const b = node.binding;
-  return [nodeDisplayTitle(node, language), node.displayName, node.folderName,
-    b?.providerTitle, b?.providerTitleCn, b?.providerTitleEn, b?.providerTitleJa, b?.providerTitleKo,
-    ...(b?.providerAliases ?? []), ...node.userTags.map(tag => tag.name)]
-    .some(value => value?.normalize("NFKC").toLocaleLowerCase(language).includes(normalized));
+  const tb = node.tmdbBinding?.active ? node.tmdbBinding.movie : null;
+  return matchesMultiTermCjk(
+    [
+      nodeDisplayTitle(node, language),
+      node.displayName,
+      node.folderName,
+      b?.providerTitle,
+      b?.providerTitleCn,
+      b?.providerTitleEn,
+      b?.providerTitleJa,
+      b?.providerTitleKo,
+      ...(b?.providerAliases ?? []),
+      tb?.title,
+      tb?.originalTitle,
+      ...node.userTags.map(tag => tag.name),
+    ],
+    query,
+    language,
+  );
 }

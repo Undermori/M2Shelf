@@ -93,8 +93,20 @@ import {Icon, type IconName} from './Icon';
 import {MarkdownDocumentView} from './MarkdownDocumentView';
 import {handleMarkdownKeyDown, MarkdownFormatBar} from './MarkdownEditorTools';
 import {NoteReadingTools, NoteSkinControls, NoteTypographyControls} from './NoteReadingToolbar';
+import {NoteFindReplaceBar} from './NoteFindReplaceBar';
+import {NoteScriptMetricsBar} from './NoteScriptMetricsBar';
 import {readingSkinCssVars} from '../lib/readingSkins';
 import {NoteReferenceDrawer} from './NoteReferenceDrawer';
+import {WikiLinkSuggest} from './WikiLinkSuggest';
+import {
+  extractProofreadMarkers,
+  findTextMatches,
+  focusTextareaAtLine,
+  focusTextareaAtRange,
+  replaceAllMatches,
+  replaceSingleMatch,
+  type ProofreadMarker,
+} from '../lib/noteProofread';
 import {
   appendToPrivateNote,
   clearPrivateNote,
@@ -455,7 +467,12 @@ export function UnifiedNotesStudio({
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
+  const [replaceOpen, setReplaceOpen] = useState(false);
+  const [replaceText, setReplaceText] = useState('');
   const [activeMatch, setActiveMatch] = useState(0);
+  const [tocTab, setTocTab] = useState<'toc' | 'proofread'>('toc');
+  const [quickReturnTo, setQuickReturnTo] = useState<'preview' | 'focus' | null>(null);
+  const [selectedText, setSelectedText] = useState('');
   const [activeHeading, setActiveHeading] = useState('');
   const [progress, setProgress] = useState(0);
   const {alwaysOnTop, topBusy, toggleTop} = useNoteAlwaysOnTop(() => onError(v2.alwaysOnTopFailed));
@@ -567,12 +584,21 @@ export function UnifiedNotesStudio({
     () => findMarkdownMatches(parsed, findOpen ? findQuery : ''),
     [parsed, findOpen, findQuery],
   );
+  const textMatches = useMemo(
+    () => (findOpen ? findTextMatches(activeBody, findQuery) : []),
+    [findOpen, activeBody, findQuery],
+  );
+  const proofreadMarkers = useMemo(() => extractProofreadMarkers(activeBody), [activeBody]);
   const effectiveMode =
     freeFocused || activeDoc?.readOnly || isExternal
       ? 'preview'
       : compactEditor && mode === 'split'
         ? 'preview'
         : mode;
+  const effectiveFindCount =
+    effectiveMode === 'edit' || (effectiveMode === 'split' && replaceOpen)
+      ? textMatches.length
+      : matches.length;
   const isDirty = !isExternal && activeKind === 'free' && Boolean(value && value.body !== value.document.body);
   const selectedFreeKey =
     activeKind === 'free' && doc ? freeNoteIdentity(doc.rootKey, doc.relativePath) : null;
@@ -1317,9 +1343,15 @@ export function UnifiedNotesStudio({
     }
   };
 
-  const openFind = () => {
+  const openFind = (withReplace = false) => {
     setFindOpen(true);
-    if (effectiveMode === 'edit') changeFreeMode('preview');
+    if (withReplace && !isExternal && !activeDoc?.readOnly) {
+      setReplaceOpen(true);
+      if (freeFocused) setFreeFocused(false);
+      if (effectiveMode === 'preview') changeFreeMode('edit');
+    } else if (effectiveMode === 'edit') {
+      changeFreeMode(compactEditor ? 'preview' : 'split');
+    }
     window.requestAnimationFrame(() => {
       findInput.current?.focus();
       findInput.current?.select();
@@ -1327,11 +1359,107 @@ export function UnifiedNotesStudio({
   };
   const closeFind = () => {
     setFindOpen(false);
+    setReplaceOpen(false);
     setFindQuery('');
     previewRef.current?.focus({preventScroll: true});
   };
   const navigateMatch = (direction: number) => {
-    if (matches.length) setActiveMatch(c => (c + direction + matches.length) % matches.length);
+    if (!effectiveFindCount) return;
+    const next = (activeMatch + direction + effectiveFindCount) % effectiveFindCount;
+    setActiveMatch(next);
+    if (effectiveMode !== 'preview' && textMatches[next]) {
+      focusTextareaAtRange(textareaRef.current, activeBody, textMatches[next].start, textMatches[next].end);
+    }
+  };
+  const replaceCurrent = () => {
+    if (!session || isExternal || activeDoc?.readOnly || !textMatches.length) return;
+    const idx = Math.min(activeMatch, textMatches.length - 1);
+    const nextBody = replaceSingleMatch(activeBody, textMatches[idx], replaceText);
+    updateDraft(nextBody);
+    notifyToast('success', v2.replacedCount.replace('{count}', '1'));
+    window.requestAnimationFrame(() => {
+      const updated = findTextMatches(nextBody, findQuery);
+      const nextIdx = updated.length ? Math.min(idx, updated.length - 1) : 0;
+      setActiveMatch(nextIdx);
+      if (updated[nextIdx]) {
+        focusTextareaAtRange(textareaRef.current, nextBody, updated[nextIdx].start, updated[nextIdx].end);
+      }
+    });
+  };
+  const replaceAll = () => {
+    if (!session || isExternal || activeDoc?.readOnly || !findQuery.trim()) return;
+    const {body: nextBody, count} = replaceAllMatches(activeBody, findQuery, replaceText);
+    if (!count) return;
+    updateDraft(nextBody);
+    setActiveMatch(0);
+    notifyToast('success', v2.replacedCount.replace('{count}', String(count)));
+  };
+  const quickEditAtLine = (line: number) => {
+    if (!session || isExternal || activeDoc?.readOnly || docLoading || busyModal) return;
+    const origin: 'preview' | 'focus' = freeFocused ? 'focus' : 'preview';
+    setQuickReturnTo(origin);
+    if (freeFocused) setFreeFocused(false);
+    if (mode === 'preview') changeFreeMode('edit');
+    window.requestAnimationFrame(() => focusTextareaAtLine(textareaRef.current, activeBody, line));
+  };
+  const finishQuickEdit = async () => {
+    const origin = quickReturnTo;
+    setQuickReturnTo(null);
+    if (!origin) return;
+    if (session && !session.value.conflict) {
+      await flushFreeNote(session);
+    }
+    if (origin === 'focus') {
+      if (session && session.value.body === session.value.document.body && !session.value.error) {
+        setFreeFocused(true);
+      }
+    } else {
+      changeFreeMode('preview');
+    }
+  };
+  const jumpToProofreadMarker = (marker: ProofreadMarker) => {
+    if (effectiveMode !== 'preview' && textareaRef.current) {
+      focusTextareaAtRange(textareaRef.current, activeBody, marker.start, marker.end);
+      if (narrow) setTocOpen(false);
+      return;
+    }
+    const nodes = [...(previewRef.current?.querySelectorAll<HTMLElement>('[data-md-line]') ?? [])];
+    const exact =
+      nodes.find(el => Number(el.dataset.mdLine) === marker.line) ??
+      nodes.filter(el => Number(el.dataset.mdLine) <= marker.line).pop() ??
+      nodes[0];
+    if (exact) {
+      exact.scrollIntoView?.({block: 'center', behavior: readingScrollBehavior()});
+      exact.classList.add('is-proofread-located');
+      window.setTimeout(() => exact.classList.remove('is-proofread-located'), 1400);
+    }
+    if (narrow) setTocOpen(false);
+  };
+  const updateSelectionMetrics = () => {
+    const ta = textareaRef.current;
+    if (ta && document.activeElement === ta) {
+      setSelectedText(ta.value.slice(ta.selectionStart, ta.selectionEnd));
+      return;
+    }
+    const sel = typeof window !== 'undefined' ? window.getSelection?.() : null;
+    if (sel && !sel.isCollapsed && previewRef.current?.contains(sel.anchorNode)) {
+      setSelectedText(sel.toString());
+    } else {
+      setSelectedText('');
+    }
+  };
+  const handleOpenInExternalEditor = async (relativePath: string, rootKey: string) => {
+    if (!desktopAvailable || typeof api.openFreeNoteExternal !== 'function') return;
+    if (!(await flushBeforeSwitch())) {
+      onError(v2.draftUnsaved);
+      return;
+    }
+    try {
+      await api.openFreeNoteExternal(relativePath, rootKey);
+      notifyToast('success', v2.openedInExternalEditor);
+    } catch (err) {
+      onError(freeNoteError(err, language));
+    }
   };
 
   const canFocusCurrentNote = Boolean(
@@ -1356,6 +1484,8 @@ export function UnifiedNotesStudio({
     popover,
     tocOpen,
     listOpen,
+    quickReturnTo,
+    finishQuickEdit,
     activeKind,
     hasOpenFree: Boolean((activeKind === 'free' || activeKind === 'external') && activeDoc),
     newNote: () => openCreateNoteModal(),
@@ -1379,6 +1509,8 @@ export function UnifiedNotesStudio({
     popover,
     tocOpen,
     listOpen,
+    quickReturnTo,
+    finishQuickEdit,
     activeKind,
     hasOpenFree: Boolean((activeKind === 'free' || activeKind === 'external') && activeDoc),
     newNote: () => openCreateNoteModal(),
@@ -1439,6 +1571,11 @@ export function UnifiedNotesStudio({
         return;
       }
       if (event.isComposing || event.defaultPrevented || document.querySelector('[aria-modal=true], dialog[open]')) return;
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'h' && s.hasOpenFree) {
+        event.preventDefault();
+        s.openFind(true);
+        return;
+      }
       if (isNoteFocusShortcut(event)) {
         if (noteFocusShortcutBlocked(event)) return;
         event.preventDefault();
@@ -1453,6 +1590,9 @@ export function UnifiedNotesStudio({
         } else if (s.tocOpen) {
           event.preventDefault();
           setTocOpen(false);
+        } else if (s.quickReturnTo) {
+          event.preventDefault();
+          void s.finishQuickEdit();
         } else if (s.freeFocused) {
           event.preventDefault();
           void s.toggleFreeFocus();
@@ -1635,6 +1775,13 @@ export function UnifiedNotesStudio({
   }, [session?.key, activeDoc?.revision, activeKind, isExternal, effectiveMode, prefs.typography]);
 
   const jumpToHeading = (id: string) => {
+    if (effectiveMode === 'edit') {
+      const h = parsed.headings.find(item => item.id === id);
+      if (h) focusTextareaAtLine(textareaRef.current, activeBody, h.line);
+      setActiveHeading(id);
+      if (narrow) setTocOpen(false);
+      return;
+    }
     const heading = [...(previewRef.current?.querySelectorAll<HTMLElement>('[data-md-heading]') ?? [])].find(
       item => item.id === id,
     );
@@ -2284,6 +2431,12 @@ export function UnifiedNotesStudio({
     }
     if (desktopAvailable) {
       items.push({
+        id: 'open-note-external-editor',
+        label: v2.openInExternalEditor,
+        icon: 'external',
+        onSelect: () => void handleOpenInExternalEditor(item.relativePath, tree.rootKey),
+      });
+      items.push({
         id: 'reveal-note',
         label: v2.revealFile,
         icon: 'folder',
@@ -2452,6 +2605,16 @@ export function UnifiedNotesStudio({
           : []),
         ...(!isExternal
           ? [
+              ...(desktopAvailable
+                ? [
+                    {
+                      id: 'open-in-external-editor',
+                      label: v2.openInExternalEditor,
+                      icon: 'external' as IconName,
+                      onSelect: () => void handleOpenInExternalEditor(activeDoc.relativePath, activeDoc.rootKey),
+                    },
+                  ]
+                : []),
               {
                 id: 'reveal',
                 label: v2.revealFile,
@@ -2844,7 +3007,7 @@ export function UnifiedNotesStudio({
                   aria-label={v2.addLocalFolder}
                   onClick={() => void handleAddLocalFolder()}
                 >
-                  <Icon name="folder-open" />
+                  <Icon name="plus" />
                 </button>
               )}
             </div>
@@ -3196,23 +3359,45 @@ export function UnifiedNotesStudio({
                         disabled={Boolean(activeDoc.readOnly) && item !== 'preview'}
                         aria-pressed={mode === item}
                         className={mode === item ? 'is-active' : undefined}
-                        onClick={() => changeFreeMode(item)}
+                        onClick={() => {
+                          setQuickReturnTo(null);
+                          changeFreeMode(item);
+                        }}
                       >
                         {item === 'edit' ? v2.editMode : item === 'split' ? v2.splitMode : v2.previewMode}
                       </button>
                     ))}
                   </div>
                 ))}
+              {quickReturnTo && !freeFocused && (
+                <button
+                  type="button"
+                  className="button ghost wb-note-return-btn"
+                  onClick={() => void finishQuickEdit()}
+                >
+                  {quickReturnTo === 'focus' ? v2.returnToFocus : v2.returnToPreview}
+                </button>
+              )}
+              {!freeFocused && !isExternal && desktopAvailable && (
+                <button
+                  type="button"
+                  className="wb-note-reading-tool"
+                  title={v2.openInExternalEditor}
+                  aria-label={v2.openInExternalEditor}
+                  onClick={() => void handleOpenInExternalEditor(activeDoc.relativePath, activeDoc.rootKey)}
+                >
+                  <Icon name="external" />
+                  <span className="wb-note-tool-label">{v2.openInExternalEditorShort}</span>
+                </button>
+              )}
               <NoteReadingTools
                 focused={freeFocused}
                 onToggleFocus={() => void toggleFreeFocus()}
                 tocOpen={tocOpen}
-                onToggleToc={() => {
-                  if (effectiveMode === 'edit') changeFreeMode('preview');
-                  setTocOpen(c => !c);
-                }}
+                proofreadCount={proofreadMarkers.length}
+                onToggleToc={() => setTocOpen(c => !c)}
                 findOpen={findOpen}
-                onFind={openFind}
+                onFind={() => openFind(false)}
                 skin={prefs.typography.skin}
                 skinOpen={popover === 'skin'}
                 onToggleSkin={() => {
@@ -3340,8 +3525,9 @@ export function UnifiedNotesStudio({
                   <>
                     <nav className="wb-note-breadcrumbs" aria-label={v2.notePathBreadcrumb}>
                       <ol>
-                        {activeBreadcrumbParts.map(crumb => (
+                        {activeBreadcrumbParts.map((crumb, index) => (
                           <li key={`${activeDoc.rootKey}:${crumb.subfolder}`}>
+                            {index > 0 && <Icon aria-hidden="true" className="breadcrumb-chevron" name="chevron" />}
                             <button
                               type="button"
                               onClick={() => {
@@ -3358,11 +3544,22 @@ export function UnifiedNotesStudio({
                           </li>
                         ))}
                         <li aria-current="page">
+                          {activeBreadcrumbParts.length > 0 && (
+                            <Icon aria-hidden="true" className="breadcrumb-chevron" name="chevron" />
+                          )}
                           <span>{`${activeDoc.title}.md`}</span>
                         </li>
                       </ol>
                     </nav>
                     <div className="wb-note-path-actions">
+                      {effectiveMode === 'preview' && activeBody.trim().length > 0 && (
+                        <NoteScriptMetricsBar
+                          body={activeBody}
+                          selectedText={selectedText}
+                          speechRateCpm={prefs.typography.speechRateCpm}
+                          onChangeSpeechRate={rate => typography({speechRateCpm: rate})}
+                        />
+                      )}
                       {activeDocFolder?.directory && (
                         <button
                           type="button"
@@ -3414,34 +3611,27 @@ export function UnifiedNotesStudio({
             )}
 
             {findOpen && (
-              <div className="wb-note-find-bar" role="search" aria-label={v2.findInNote}>
-                <input
-                  ref={findInput}
-                  type="search"
-                  aria-label={v2.findPlaceholder}
-                  placeholder={v2.findPlaceholder}
-                  value={findQuery}
-                  onChange={e => setFindQuery(e.target.value)}
-                  onKeyDown={e => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      navigateMatch(e.shiftKey ? -1 : 1);
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      closeFind();
-                    }
-                  }}
-                />
-                <span role="status">
-                  {v2.findResults
-                    .replace('{current}', String(matches.length ? Math.min(activeMatch + 1, matches.length) : 0))
-                    .replace('{total}', String(matches.length))}
-                </span>
-                {tool(v2.findPrevious, 'chevron-up', () => navigateMatch(-1), undefined, !matches.length)}
-                {tool(v2.findNext, 'chevron-down', () => navigateMatch(1), undefined, !matches.length)}
-                {tool(v2.findClose, 'close', closeFind)}
-              </div>
+              <NoteFindReplaceBar
+                inputRef={findInput}
+                inputType="search"
+                inputAriaLabel={v2.findPlaceholder}
+                query={findQuery}
+                onQueryChange={value => {
+                  setFindQuery(value);
+                  setActiveMatch(0);
+                }}
+                replaceOpen={replaceOpen}
+                onToggleReplace={() => setReplaceOpen(c => !c)}
+                replaceText={replaceText}
+                onReplaceTextChange={setReplaceText}
+                matchCount={effectiveFindCount}
+                activeMatch={activeMatch}
+                canReplace={!isExternal && !activeDoc.readOnly && !freeFocused}
+                onMove={navigateMatch}
+                onReplaceCurrent={replaceCurrent}
+                onReplaceAll={replaceAll}
+                onClose={closeFind}
+              />
             )}
 
             {activeDoc.readOnly && !isExternal && (
@@ -3495,45 +3685,98 @@ export function UnifiedNotesStudio({
                 />
               )}
               <div className="wb-note-reading-body">
-                {tocOpen && effectiveMode !== 'edit' && (
+                {tocOpen && (
                   <aside className="wb-note-toc" aria-label={v2.toc}>
-                    <div>
-                      <strong>{v2.toc}</strong>
+                    <div className="wb-note-toc-head">
+                      <div className="wb-note-toc-tabs" role="tablist">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={tocTab === 'toc'}
+                          className={tocTab === 'toc' ? 'is-active' : undefined}
+                          onClick={() => setTocTab('toc')}
+                        >
+                          {v2.tocLabel}
+                          <span>{parsed.headings.length}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={tocTab === 'proofread'}
+                          className={tocTab === 'proofread' ? 'is-active' : undefined}
+                          onClick={() => setTocTab('proofread')}
+                        >
+                          {v2.proofreadTab}
+                          <span>{proofreadMarkers.length}</span>
+                        </button>
+                      </div>
                       {tool(v2.toc, 'close', () => setTocOpen(false))}
                     </div>
-                    <nav>
-                      {parsed.headings.length ? (
-                        parsed.headings.map(heading => (
-                          <button
-                            key={heading.id}
-                            type="button"
-                            style={{paddingInlineStart: `${10 + (heading.level - 1) * 10}px`}}
-                            aria-current={activeHeading === heading.id ? 'location' : undefined}
-                            onClick={() => jumpToHeading(heading.id)}
-                          >
-                            {heading.text}
-                          </button>
-                        ))
-                      ) : (
-                        <p>{v2.tocEmpty}</p>
-                      )}
-                    </nav>
+                    {tocTab === 'toc' ? (
+                      <nav>
+                        {parsed.headings.length ? (
+                          parsed.headings.map(heading => (
+                            <button
+                              key={heading.id}
+                              type="button"
+                              style={{paddingInlineStart: `${10 + (heading.level - 1) * 10}px`}}
+                              aria-current={activeHeading === heading.id ? 'location' : undefined}
+                              onClick={() => jumpToHeading(heading.id)}
+                            >
+                              {heading.text}
+                            </button>
+                          ))
+                        ) : (
+                          <p>{v2.tocEmpty}</p>
+                        )}
+                      </nav>
+                    ) : (
+                      <nav className="wb-proofread-list">
+                        {proofreadMarkers.length ? (
+                          proofreadMarkers.map(marker => (
+                            <button
+                              key={marker.id}
+                              type="button"
+                              className={`wb-proofread-item is-${marker.kind}`}
+                              onClick={() => jumpToProofreadMarker(marker)}
+                            >
+                              <span className="wb-proofread-kind">
+                                {marker.kind === 'comment'
+                                  ? v2.proofreadKindComment
+                                  : marker.kind === 'highlight'
+                                    ? v2.proofreadKindHighlight
+                                    : v2.proofreadKindQuestion}
+                              </span>
+                              <span className="wb-proofread-text">{marker.text}</span>
+                              <small>L{marker.line + 1}</small>
+                            </button>
+                          ))
+                        ) : (
+                          <p>{v2.proofreadEmpty}</p>
+                        )}
+                      </nav>
+                    )}
                   </aside>
                 )}
                 <div className="wb-freenote-panes">
                   {effectiveMode !== 'preview' && (
-                    <textarea
-                      ref={textareaRef}
-                      aria-label={activeDoc.title}
-                      disabled={docLoading || Boolean(activeDoc.readOnly) || busyModal}
-                      placeholder={t('studio.notePlaceholder')}
-                      value={activeBody}
-                      onChange={e => updateDraft(e.target.value)}
-                      onKeyDown={e => handleMarkdownKeyDown(e, activeBody, updateDraft)}
-                      onBlur={() => {
-                        if (session && !session.value.conflict) void flushFreeNote(session);
-                      }}
-                    />
+                    <div className="wb-note-textarea-wrap">
+                      <textarea
+                        ref={textareaRef}
+                        aria-label={activeDoc.title}
+                        disabled={docLoading || Boolean(activeDoc.readOnly) || busyModal}
+                        placeholder={t('studio.notePlaceholder')}
+                        value={activeBody}
+                        onChange={e => updateDraft(e.target.value)}
+                        onSelect={updateSelectionMetrics}
+                        onKeyUp={updateSelectionMetrics}
+                        onKeyDown={e => handleMarkdownKeyDown(e, activeBody, updateDraft)}
+                        onBlur={() => {
+                          if (session && !session.value.conflict) void flushFreeNote(session);
+                        }}
+                      />
+                      <WikiLinkSuggest textareaRef={textareaRef} body={activeBody} onChange={updateDraft} />
+                    </div>
                   )}
                   {effectiveMode !== 'edit' && (
                     <div
@@ -3541,6 +3784,7 @@ export function UnifiedNotesStudio({
                       className="wb-note-reading-scroll"
                       tabIndex={-1}
                       onScroll={onPreviewScroll}
+                      onMouseUp={updateSelectionMetrics}
                       style={
                         {
                           '--note-font-size': `${prefs.typography.fontSize}px`,
@@ -3558,6 +3802,9 @@ export function UnifiedNotesStudio({
                           freeFocused || activeDoc.readOnly || isExternal
                             ? undefined
                             : line => updateDraft(toggleMarkdownTaskLine(activeBody, line))
+                        }
+                        onDoubleClickLine={
+                          activeDoc.readOnly || isExternal ? undefined : quickEditAtLine
                         }
                         searchQuery={findOpen ? findQuery : ''}
                         activeMatch={activeMatch}
@@ -3581,9 +3828,12 @@ export function UnifiedNotesStudio({
                             ? v2.draftUnsaved
                             : t('note.saved')}
                     </span>
-                    <span className="studio-note-count">
-                      {t('studio.characterCount', {count: [...activeBody].length})}
-                    </span>
+                    <NoteScriptMetricsBar
+                      body={activeBody}
+                      selectedText={selectedText}
+                      speechRateCpm={prefs.typography.speechRateCpm}
+                      onChangeSpeechRate={rate => typography({speechRateCpm: rate})}
+                    />
                   </div>
                   <div className="studio-note-actions">
                     <button type="button" className="button ghost" onClick={() => void copyFreeDraft()}>

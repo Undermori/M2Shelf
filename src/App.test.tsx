@@ -399,13 +399,13 @@ describe("startup refresh and work browsing", () => {
     expect(document.querySelector('.search-page')).toBeNull();
 
     fireEvent.keyDown(window,{key:',',ctrlKey:true});
-    await screen.findByText('关于');expect(document.querySelector('.settings-page')).toBeTruthy();
+    await screen.findByRole('heading',{name:'关于'});expect(document.querySelector('.settings-page')).toBeTruthy();
 
     fireEvent.keyDown(window,{key:'F',ctrlKey:true,shiftKey:true});
     await waitFor(()=>expect(document.querySelector('.search-page')).toBeTruthy());
 
     fireEvent.click(screen.getByRole('menuitem',{name:'文件'}));fireEvent.click(screen.getByRole('menuitem',{name:'设置'}));
-    await screen.findByText('关于');expect(document.querySelector('.settings-page')).toBeTruthy();
+    await screen.findByRole('heading',{name:'关于'});expect(document.querySelector('.settings-page')).toBeTruthy();
     fireEvent.click(screen.getByRole('menuitem',{name:'帮助'}));fireEvent.click(screen.getByRole('menuitem',{name:'关于 M²Shelf'}));
     await waitFor(()=>expect(Element.prototype.scrollIntoView).toHaveBeenCalled());
   });
@@ -566,7 +566,7 @@ describe("startup refresh and work browsing", () => {
     mount();
     await screen.findByText("Example Work");
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    await screen.findByText("关于");
+    await screen.findByRole("heading", { name: "关于" });
     const languageSelect = within(document.querySelector('.settings-page')!).getByRole("combobox", { name: "界面语言" }) as HTMLSelectElement;
     await waitFor(() => expect(languageSelect.disabled).toBe(false));
     chooseOption(languageSelect, language);

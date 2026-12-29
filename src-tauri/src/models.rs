@@ -929,6 +929,7 @@ pub struct ComicReaderSettings {
     pub layout: String,
     pub mode: String,
     pub wide_page_alone: bool,
+    pub cover_page_alone: bool,
 }
 impl Default for ComicReaderSettings {
     fn default() -> Self {
@@ -937,6 +938,7 @@ impl Default for ComicReaderSettings {
             layout: "DOUBLE".into(),
             mode: "PAGED".into(),
             wide_page_alone: true,
+            cover_page_alone: false,
         }
     }
 }

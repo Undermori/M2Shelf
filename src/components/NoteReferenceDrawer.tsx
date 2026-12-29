@@ -3,6 +3,7 @@ import {api} from '../lib/api';
 import {useI18n} from '../lib/i18n';
 import {notifyToast} from '../lib/toast';
 import {workbenchV2Copy} from '../lib/workbenchV2Copy';
+import {formatScreenshotForTypora} from '../lib/typoraSnippets';
 import type {CollectionTarget} from '../types/collection';
 import type {TargetWorkbenchLinks} from '../types/workspace';
 import {Icon} from './Icon';
@@ -97,20 +98,40 @@ export function NoteReferenceDrawer({
                       <ScreenshotRaster image={shot} />
                       <span>{shot.fileName}</span>
                     </button>
-                    <button
-                      type="button"
-                      className="button ghost wb-ref-insert"
-                      onClick={() => {
-                        const details = [shot.note, ...shot.tags].filter(Boolean).join(' · ');
-                        const line = details
-                          ? `\n> 截图：\`${shot.fileName}\` — ${details}\n`
-                          : `\n> 截图：\`${shot.fileName}\`\n`;
-                        onInsertReference(line);
-                        notifyToast('success', v2.insertedRef);
-                      }}
-                    >
-                      <Icon name="plus" />{v2.insertRef}
-                    </button>
+                    <div className="wb-ref-shot-actions">
+                      <button
+                        type="button"
+                        className="button ghost wb-ref-insert"
+                        onClick={() => {
+                          const details = [shot.note, ...shot.tags].filter(Boolean).join(' · ');
+                          const line = details
+                            ? `\n> 截图：\`${shot.fileName}\` — ${details}\n`
+                            : `\n> 截图：\`${shot.fileName}\`\n`;
+                          onInsertReference(line);
+                          notifyToast('success', v2.insertedRef);
+                        }}
+                      >
+                        <Icon name="plus" />{v2.insertRef}
+                      </button>
+                      <button
+                        type="button"
+                        className="button ghost wb-ref-insert"
+                        title={v2.copyTyporaSnippet}
+                        onClick={() => {
+                          const snippet = formatScreenshotForTypora({
+                            fileName: shot.fileName,
+                            note: shot.note,
+                            tags: shot.tags,
+                          });
+                          void navigator.clipboard
+                            ?.writeText(snippet)
+                            .then(() => notifyToast('success', v2.copiedTyporaSnippet))
+                            .catch(() => notifyToast('error', v2.mdCopyFailed));
+                        }}
+                      >
+                        <Icon name="file" />{v2.copyTyporaSnippet}
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>

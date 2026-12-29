@@ -105,9 +105,11 @@ fn relative_path(source: &str, root: &str) -> Option<String> {
 }
 
 fn supported(book: &ComicBook) -> bool {
+    let lower = book.source_path.to_ascii_lowercase();
     book.source_kind == "IMAGE_FOLDER"
         || (book.source_kind == "ZIP_ARCHIVE"
-            && (book.source_path.to_ascii_lowercase().ends_with(".cbz")
+            && (lower.ends_with(".cbz")
+                || lower.ends_with(".cb7")
                 || matches!(
                     book.document_format.as_deref(),
                     Some("PDF" | "EPUB" | "TXT" | "MOBI" | "AZW3")
@@ -1170,5 +1172,13 @@ mod tests {
         rejected(&db, a, "UNSUPPORTED");
         f.connection.execute("UPDATE comic_books SET source_path='R:\\SyntheticLibrarySpoof\\Vol 01.cbz' WHERE id=?1",[a]).unwrap();
         assert_eq!(lookup(&db, a, None).unwrap_err(), "COMIC_BOOK_NOT_FOUND");
+    }
+
+    #[test]
+    fn cb7_series_volumes_resolve_next_volume() {
+        let (_temp, mut f, db) = fixture("FOLDER", false);
+        let a = f.file_book("Series/Vol 01.cb7").unwrap();
+        let b = f.file_book("Series/Vol 02.cb7").unwrap();
+        assert_eq!(lookup(&db, a, None).unwrap().next.map(|n| n.id), Some(b));
     }
 }

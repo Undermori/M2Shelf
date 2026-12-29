@@ -210,6 +210,15 @@ impl Factory {
                 [],
             )
             .map_err(|e| e.to_string())?;
+            c.execute_batch(include_str!(
+                "../../../src-tauri/migrations/0040_reader_highlights_and_playback_resume.sql"
+            ))
+            .map_err(|e| e.to_string())?;
+            c.execute(
+                "INSERT INTO mediashelf_schema_migrations(version) VALUES(40)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
         }
         let video = matches!(
             kind,
@@ -257,7 +266,7 @@ impl Factory {
             .rsplit_once('.')
             .map_or("", |(_, s)| s)
             .to_ascii_uppercase();
-        if !["PDF", "EPUB", "TXT", "MOBI", "AZW3", "CBZ"].contains(&format.as_str()) {
+        if !["PDF", "EPUB", "TXT", "MOBI", "AZW3", "CBZ", "CB7"].contains(&format.as_str()) {
             return Err("UNSUPPORTED_SYNTHETIC_BOOK".into());
         }
         let id = if self.mode == "VIDEO_FILE" {
@@ -269,7 +278,7 @@ impl Factory {
         } else {
             self.node(path.rsplit_once('/').map_or("", |(p, _)| p))?
         };
-        self.connection.execute("INSERT INTO comic_books(node_id,source_path,source_kind,display_name,revision,modified_at,page_count,file_size,reader_format) VALUES(?1,?2,'ZIP_ARCHIVE',?3,?4,'2026-01-01',1,100,?5)",params![id,Self::absolute(path),path,format!("synthetic-revision:{path}"),if format=="CBZ"{None}else{Some(format.as_str())}]).map_err(|e|e.to_string())?;
+        self.connection.execute("INSERT INTO comic_books(node_id,source_path,source_kind,display_name,revision,modified_at,page_count,file_size,reader_format) VALUES(?1,?2,'ZIP_ARCHIVE',?3,?4,'2026-01-01',1,100,?5)",params![id,Self::absolute(path),path,format!("synthetic-revision:{path}"),if format=="CBZ"||format=="CB7"{None}else{Some(format.as_str())}]).map_err(|e|e.to_string())?;
         let book = self.connection.last_insert_rowid();
         self.connection.execute("INSERT INTO comic_pages(comic_book_id,page_index,page_name,source_locator,file_size,modified_at) VALUES(?1,0,'synthetic chapter','source-chapter:0',100,'2026-01-01')",[book]).map_err(|e|e.to_string())?;
         Ok(book)

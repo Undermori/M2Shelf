@@ -199,20 +199,51 @@ export function readingSkinCssVars(
 }
 
 const PDF_SKIN_KEY = 'm2shelf.pdfReader.skin.v1';
+const PDF_PAGE_ADAPT_KEY = 'm2shelf.pdfReader.pageColorAdapt.v1';
 export const READING_SKIN_CHANGE_EVENT = 'm2shelf:reading-skin-change';
+
+let fallbackPdfSkin: PdfReaderSkinId = 'ORIGINAL';
+let fallbackPdfPageAdapt = false;
 
 export function loadPdfReaderSkin(): PdfReaderSkinId {
   try {
     const value = window.localStorage.getItem(PDF_SKIN_KEY);
-    if (isPdfReaderSkinId(value)) return value;
-  } catch { /* Restricted storage keeps original paper default. */ }
-  return 'ORIGINAL';
+    if (isPdfReaderSkinId(value)) {
+      fallbackPdfSkin = value;
+      return value;
+    }
+    if (value !== null) return 'ORIGINAL';
+  } catch { /* Restricted storage uses in-memory session preference. */ }
+  return fallbackPdfSkin;
 }
 
 export function savePdfReaderSkin(skin: PdfReaderSkinId) {
+  fallbackPdfSkin = skin;
   try {
     window.localStorage.setItem(PDF_SKIN_KEY, skin);
   } catch { /* Skin preference never blocks reading. */ }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event(READING_SKIN_CHANGE_EVENT));
+  }
+}
+
+/** By default PDF skins only recolor surrounding chrome/backdrop so comic/art PDFs keep true colors. */
+export function loadPdfPageColorAdapt(): boolean {
+  try {
+    const value = window.localStorage.getItem(PDF_PAGE_ADAPT_KEY);
+    if (value !== null) {
+      fallbackPdfPageAdapt = value === '1';
+      return fallbackPdfPageAdapt;
+    }
+  } catch { /* Restricted storage uses in-memory session preference. */ }
+  return fallbackPdfPageAdapt;
+}
+
+export function savePdfPageColorAdapt(enabled: boolean) {
+  fallbackPdfPageAdapt = enabled;
+  try {
+    window.localStorage.setItem(PDF_PAGE_ADAPT_KEY, enabled ? '1' : '0');
+  } catch { /* Never block reading. */ }
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event(READING_SKIN_CHANGE_EVENT));
   }

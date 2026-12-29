@@ -130,7 +130,7 @@ pub(crate) fn first_image_cover_source(
     let candidate = database.read_snapshot(|c| {
         db::ensure_node_visible_conn(c, node_id)?;
         if !db::get_node_conn(c, node_id)?.media_kind.is_book() { return Ok(None); }
-        c.query_row("WITH RECURSIVE visible(id) AS (SELECT id FROM nodes WHERE id=?1 AND node_type<>'IGNORED' UNION ALL SELECT n.id FROM nodes n JOIN visible v ON n.parent_node_id=v.id WHERE n.node_type<>'IGNORED') SELECT b.id,b.revision,p.page_name FROM comic_books b JOIN visible v ON v.id=b.node_id JOIN comic_pages p ON p.comic_book_id=b.id AND p.page_index=0 WHERE b.source_resource_id IS NULL AND b.index_error IS NULL AND (b.source_kind='IMAGE_FOLDER' OR lower(b.source_path) LIKE '%.cbz' OR COALESCE(b.reader_format,b.document_format) IN ('PDF','EPUB','MOBI','AZW3')) ORDER BY b.source_path COLLATE NOCASE,b.id LIMIT 1", [node_id], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?)))
+        c.query_row("WITH RECURSIVE visible(id) AS (SELECT id FROM nodes WHERE id=?1 AND node_type<>'IGNORED' UNION ALL SELECT n.id FROM nodes n JOIN visible v ON n.parent_node_id=v.id WHERE n.node_type<>'IGNORED') SELECT b.id,b.revision,p.page_name FROM comic_books b JOIN visible v ON v.id=b.node_id JOIN comic_pages p ON p.comic_book_id=b.id AND p.page_index=0 WHERE b.source_resource_id IS NULL AND b.index_error IS NULL AND (b.source_kind='IMAGE_FOLDER' OR lower(b.source_path) LIKE '%.cbz' OR lower(b.source_path) LIKE '%.cb7' OR COALESCE(b.reader_format,b.document_format) IN ('PDF','EPUB','MOBI','AZW3')) ORDER BY b.source_path COLLATE NOCASE,b.id LIMIT 1", [node_id], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?)))
             .optional().map_err(|e| e.to_string())
     })?;
     Ok(candidate)
@@ -299,6 +299,14 @@ pub fn open(database: &Database, id: i64) -> AppResult<ComicOpenResult> {
             let after=file.metadata().map_err(|_|"COMIC_READ_FAILED")?;
             if after.len()!=size||comics::modified(&after)!=stamp{return Err("COMIC_PAGE_CHANGED".into());}
             navigation.into_iter().filter_map(|(locator,title,fragment)|indexed.iter().find(|(_,path)|*path==locator).map(|(page,_)|crate::comics::BookNavigation{page_index:page.page_index,title,fragment})).collect::<Vec<_>>()
+        } else if book.document_format.as_deref()==Some("TXT") {
+            let canonical=fs::canonicalize(root).map_err(|_|"COMIC_READ_FAILED")?;
+            let mut file=checked_file(&source,&canonical,size,&stamp)?;
+            let pairs=indexed.iter().map(|(page,locator)|(page.page_index,locator.clone())).collect::<Vec<_>>();
+            let navigation=crate::text_books::navigation(&mut file,&pairs).unwrap_or_default();
+            let after=file.metadata().map_err(|_|"COMIC_READ_FAILED")?;
+            if after.len()!=size||comics::modified(&after)!=stamp{return Err("COMIC_PAGE_CHANGED".into());}
+            navigation
         } else {Vec::new()};
         let pages=indexed.into_iter().map(|(mut page,_)|{
             if let Some(merged)=merge_navigation_titles(&navigation,page.page_index){page.page_name=merged;}
@@ -384,6 +392,8 @@ pub fn open_resource(database: &Database, resource_id: i64) -> AppResult<Option<
         pages
     } else if let Some(format) = format {
         crate::ebooks::index_file(file.try_clone().map_err(|_| "COMIC_READ_FAILED")?, format)?
+    } else if comics::is_cb7(source) {
+        comics::archive_pages_cb7_file(file.try_clone().map_err(|_| "COMIC_READ_FAILED")?, None)?
     } else if comics::is_archive(source) {
         comics::archive_pages_file(file.try_clone().map_err(|_| "COMIC_READ_FAILED")?, None)?
     } else {
@@ -513,6 +523,12 @@ pub fn read_page_at_revision(
             let mut bytes=Vec::new();file.by_ref().take(comics::MAX_PAGE_BYTES+1).read_to_end(&mut bytes).map_err(|_|"COMIC_READ_FAILED".to_string())?;
             let after=file.metadata().map_err(|_|"COMIC_READ_FAILED".to_string())?;
             if after.len()!=page_size || comics::modified(&after)!=page_stamp {return Err("COMIC_PAGE_CHANGED".into());} bytes
+        } else if comics::is_cb7(&source) {
+            if !comics::valid_entry(&locator) {return Err("COMIC_ARCHIVE_PATH".into());}
+            let mut file=checked_file(&source,&root,size,&stamp)?;
+            let bytes=comics::read_cb7_entry(&mut file,&locator,page_size,crc)?;
+            let after=file.metadata().map_err(|_|"COMIC_READ_FAILED".to_string())?;
+            if after.len()!=size || comics::modified(&after)!=stamp {return Err("COMIC_PAGE_CHANGED".into());} bytes
         } else {
             if !comics::valid_entry(&locator) {return Err("COMIC_ARCHIVE_PATH".into());}
             let file=checked_file(&source,&root,size,&stamp)?;

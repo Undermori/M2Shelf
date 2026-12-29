@@ -2254,6 +2254,7 @@ pub async fn test_mpv(
 #[tauri::command]
 pub async fn play_media(
     media_file_id: i64,
+    start_seconds: Option<f64>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<()> {
@@ -2269,14 +2270,42 @@ pub async fn play_media(
             &media,
             mpv.as_deref().unwrap_or(Path::new("")),
             |_, _| {
-                monitor.launch(&database, mpv.as_deref(), &media, move |event| {
-                    let _ = app.emit("mpv-playback", event);
-                })
+                monitor.launch_at(
+                    &database,
+                    mpv.as_deref(),
+                    &media,
+                    start_seconds,
+                    move |event| {
+                        let _ = app.emit("mpv-playback", event);
+                    },
+                )
             },
         )
     })
     .await
     .map_err(|_| "PLAYER_LAUNCH_FAILED".to_string())?
+}
+
+#[tauri::command]
+pub async fn list_playback_positions(
+    file_ids: Vec<i64>,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<crate::mpv_ipc::PlaybackPosition>> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::mpv_ipc::list_positions(&db, &file_ids))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn clear_playback_position(
+    media_file_id: i64,
+    state: State<'_, AppState>,
+) -> AppResult<()> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::mpv_ipc::clear_position(&db, media_file_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn launch_media_and_record_watch<F>(
@@ -3319,6 +3348,19 @@ pub async fn remove_workspace_folder(folder_id: i64, app: AppHandle) -> AppResul
     .map_err(|_| "WORKSPACE_READ_FAILED")?
 }
 #[tauri::command]
+pub async fn set_workspace_folder_pinned(
+    folder_id: i64,
+    pinned: bool,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<crate::workspace_files::WorkspaceFolder>> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace_files::set_pinned(&db, folder_id, pinned)
+    })
+    .await
+    .map_err(|_| "WORKSPACE_READ_FAILED")?
+}
+#[tauri::command]
 pub async fn list_workspace_entries(
     folder_id: i64,
     relative_dir: String,
@@ -3965,6 +4007,26 @@ pub async fn reveal_free_note(
     .map_err(|_| "FREE_NOTE_IO")?
 }
 #[tauri::command]
+pub async fn open_free_note_external(
+    relative_path: String,
+    expected_root_key: String,
+    app: AppHandle,
+) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = lock_scan_lifecycle(&state);
+        let data = app.path().app_data_dir().map_err(|_| "FREE_NOTE_IO")?;
+        crate::free_notes::open_note_external_for_root(
+            &state.database,
+            &data,
+            &expected_root_key,
+            &relative_path,
+        )
+    })
+    .await
+    .map_err(|_| "FREE_NOTE_IO")?
+}
+#[tauri::command]
 pub async fn read_free_note_asset(
     relative_path: String,
     asset_path: String,
@@ -4309,6 +4371,90 @@ pub async fn preview_embedded_cover(
     let db = state.database.clone();
     tauri::async_runtime::spawn_blocking(move || {
         crate::cover_selection::embedded_preview(&db, &token)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn list_system_fonts() -> AppResult<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(crate::text_reader_settings::list_system_fonts)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_book_highlights(
+    book_id: i64,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<crate::book_highlights::BookHighlight>> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::book_highlights::list(&db, book_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn add_book_highlight(
+    input: crate::book_highlights::AddHighlightInput,
+    state: State<'_, AppState>,
+) -> AppResult<crate::book_highlights::BookHighlight> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::book_highlights::add(&db, input))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn remove_book_highlight(
+    book_id: i64,
+    revision: String,
+    highlight_id: i64,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<crate::book_highlights::BookHighlight>> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::book_highlights::remove(&db, book_id, &revision, highlight_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn read_audio_resource(
+    resource_file_id: i64,
+    state: State<'_, AppState>,
+) -> AppResult<tauri::ipc::Response> {
+    let db = state.database.clone();
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        crate::audio_preview::read_resource_audio(&db, resource_file_id)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn inspect_audio_track(
+    input: crate::audio_preview::AudioSourceInput,
+    state: State<'_, AppState>,
+) -> AppResult<crate::audio_preview::AudioTrackMetadata> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::audio_preview::inspect_audio_track(&db, input)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn resolve_audio_cue(
+    input: crate::audio_preview::AudioSourceInput,
+    state: State<'_, AppState>,
+) -> AppResult<crate::audio_preview::ResolvedCueAlbum> {
+    let db = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::audio_preview::resolve_audio_cue(&db, input)
     })
     .await
     .map_err(|e| e.to_string())?

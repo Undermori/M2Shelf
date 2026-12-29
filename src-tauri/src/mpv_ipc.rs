@@ -56,6 +56,173 @@ pub enum FailureReason {
     ProcessMismatch,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackPosition {
+    pub media_file_id: i64,
+    pub position_seconds: f64,
+    pub duration_seconds: f64,
+    pub updated_at: String,
+}
+
+const MIN_RESUME_SECONDS: f64 = 5.0;
+const COMPLETE_RATIO_THRESHOLD: f64 = 0.90;
+const MIN_COMPLETE_DURATION: f64 = 60.0;
+
+pub fn get_position(db: &Database, media_file_id: i64) -> AppResult<Option<PlaybackPosition>> {
+    db.read_snapshot(|c| {
+        use rusqlite::OptionalExtension;
+        c.query_row(
+            "SELECT media_file_id, position_seconds, duration_seconds, updated_at
+             FROM media_playback_positions
+             WHERE media_file_id=?1",
+            [media_file_id],
+            |r| {
+                Ok(PlaybackPosition {
+                    media_file_id: r.get(0)?,
+                    position_seconds: r.get(1)?,
+                    duration_seconds: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    })
+}
+
+pub fn list_positions(db: &Database, file_ids: &[i64]) -> AppResult<Vec<PlaybackPosition>> {
+    if file_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bounded: Vec<i64> = file_ids.iter().copied().take(500).collect();
+    db.read_snapshot(|c| {
+        let placeholders = (1..=bounded.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT p.media_file_id, p.position_seconds, p.duration_seconds, p.updated_at, f.node_id
+             FROM media_playback_positions p
+             JOIN media_files f ON f.id = p.media_file_id
+             JOIN nodes n ON n.id = f.node_id
+             WHERE n.node_type <> 'IGNORED' AND p.media_file_id IN ({placeholders})"
+        );
+        let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bounded.iter()), |r| {
+                Ok((
+                    PlaybackPosition {
+                        media_file_id: r.get(0)?,
+                        position_seconds: r.get(1)?,
+                        duration_seconds: r.get(2)?,
+                        updated_at: r.get(3)?,
+                    },
+                    r.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let mut visible = Vec::with_capacity(rows.len());
+        for (pos, node_id) in rows {
+            if crate::db::ensure_node_visible_conn(c, node_id).is_ok() {
+                visible.push(pos);
+            }
+        }
+        Ok(visible)
+    })
+}
+
+pub fn save_position(
+    db: &Database,
+    media_file_id: i64,
+    position_seconds: f64,
+    duration_seconds: f64,
+) -> AppResult<bool> {
+    if !position_seconds.is_finite() || position_seconds < 0.0 {
+        return Ok(false);
+    }
+    let duration = if duration_seconds.is_finite() && duration_seconds > 0.0 {
+        duration_seconds
+    } else {
+        0.0
+    };
+    if duration >= MIN_COMPLETE_DURATION && position_seconds >= duration * COMPLETE_RATIO_THRESHOLD
+    {
+        clear_position_internal(db, media_file_id)?;
+        return Ok(true);
+    }
+    if position_seconds < MIN_RESUME_SECONDS {
+        return Ok(false);
+    }
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    db.connect()?
+        .execute(
+            "INSERT INTO media_playback_positions(media_file_id, position_seconds, duration_seconds, updated_at)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(media_file_id) DO UPDATE SET
+               position_seconds=excluded.position_seconds,
+               duration_seconds=excluded.duration_seconds,
+               updated_at=excluded.updated_at",
+            rusqlite::params![media_file_id, position_seconds, duration, now],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(false)
+}
+
+fn clear_position_internal(db: &Database, media_file_id: i64) -> AppResult<()> {
+    db.connect()?
+        .execute(
+            "DELETE FROM media_playback_positions WHERE media_file_id=?1",
+            [media_file_id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn clear_position(db: &Database, media_file_id: i64) -> AppResult<()> {
+    use rusqlite::OptionalExtension;
+    let mut conn = db.connect()?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let node_id: Option<i64> = tx
+        .query_row(
+            "SELECT node_id FROM media_files WHERE id=?1",
+            [media_file_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(node_id) = node_id {
+        crate::db::ensure_node_visible_conn(&tx, node_id)?;
+    }
+    tx.execute(
+        "DELETE FROM media_playback_positions WHERE media_file_id=?1",
+        [media_file_id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn resolve_resume_seconds(
+    db: &Database,
+    media_file_id: i64,
+    explicit_start: Option<f64>,
+) -> Option<f64> {
+    if let Some(sec) = explicit_start {
+        return (sec.is_finite() && sec > 0.5).then_some(sec);
+    }
+    let saved = get_position(db, media_file_id).ok().flatten()?;
+    if saved.position_seconds >= MIN_RESUME_SECONDS
+        && (saved.duration_seconds <= 0.0 || saved.position_seconds < saved.duration_seconds * 0.92)
+    {
+        Some(saved.position_seconds)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Monitor {
     active: Arc<Mutex<Option<String>>>,
@@ -73,6 +240,7 @@ impl Monitor {
             .take()
             .map(|_| self.sequence.load(Ordering::Relaxed))
     }
+    #[cfg(test)]
     pub fn launch(
         &self,
         db: &Database,
@@ -80,10 +248,25 @@ impl Monitor {
         media: &MediaFile,
         emit: impl Fn(PlaybackEvent) + Send + Sync + 'static,
     ) -> AppResult<()> {
+        self.launch_at(db, executable, media, None, emit)
+    }
+    pub fn launch_at(
+        &self,
+        db: &Database,
+        executable: Option<&Path>,
+        media: &MediaFile,
+        start_seconds: Option<f64>,
+        emit: impl Fn(PlaybackEvent) + Send + Sync + 'static,
+    ) -> AppResult<()> {
         validate_launch_media(db, media)?;
+        let resume_seconds = resolve_resume_seconds(db, media.id, start_seconds);
         #[cfg(windows)]
         if let Some(executable) = executable.filter(|p| is_mpv(p)) {
-            return self.launch_mpv(db, executable, media, Arc::new(emit));
+            return self.launch_mpv(db, executable, media, resume_seconds, Arc::new(emit));
+        }
+        #[cfg(windows)]
+        if let Some(executable) = executable.filter(|p| is_mpc(p)) {
+            return self.launch_mpc(db, executable, media, resume_seconds, Arc::new(emit));
         }
         player::play_selected(executable, Path::new(&media.absolute_path))?;
         if let Some(session_id) = self.stop_session() {
@@ -115,6 +298,61 @@ fn is_mpv(path: &Path) -> bool {
         .is_some_and(|name| {
             name.eq_ignore_ascii_case("mpv.exe") || name.eq_ignore_ascii_case("mpv")
         })
+}
+
+fn is_mpc(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|p| p.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("mpc-hc64.exe")
+                || name.eq_ignore_ascii_case("mpc-hc.exe")
+                || name.eq_ignore_ascii_case("mpc-be64.exe")
+                || name.eq_ignore_ascii_case("mpc-be.exe")
+        })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MpcStatus {
+    pub filepath: String,
+    pub position_seconds: f64,
+    pub duration_seconds: f64,
+}
+
+fn decode_html_entities(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+}
+
+pub(crate) fn parse_mpc_variables_html(html: &str) -> Option<MpcStatus> {
+    let extract = |id: &str| -> Option<String> {
+        let marker = format!("id=\"{id}\"");
+        let start = html.find(&marker)?;
+        let after_tag = html[start..].find('>')?;
+        let rest = &html[start + after_tag + 1..];
+        let end = rest.find("</p>")?;
+        Some(decode_html_entities(rest[..end].trim()))
+    };
+    let filepath = extract("filepath")?;
+    if filepath.is_empty() || filepath.len() > 32768 || filepath.contains('\0') {
+        return None;
+    }
+    let pos_ms = extract("position")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let dur_ms = extract("duration")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    Some(MpcStatus {
+        filepath,
+        position_seconds: pos_ms / 1000.0,
+        duration_seconds: dur_ms / 1000.0,
+    })
 }
 
 /// Lexical lookup variants only. Never canonicalize or open an untrusted reported path.
@@ -357,6 +595,7 @@ impl Monitor {
         db: &Database,
         executable: &Path,
         media: &MediaFile,
+        resume_seconds: Option<f64>,
         emit: Arc<dyn Fn(PlaybackEvent) + Send + Sync>,
     ) -> AppResult<()> {
         use std::process::{Command, Stdio};
@@ -364,8 +603,12 @@ impl Monitor {
         let (root,path):(i64,String)=db.read_snapshot(|c|{crate::db::ensure_node_visible_conn(c,media.node_id)?;c.query_row("SELECT r.id,r.path FROM library_roots r JOIN nodes n ON n.library_root_id=r.id WHERE n.id=?1",[media.node_id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())})?;
         let token = uuid::Uuid::new_v4().to_string();
         let pipe = format!(r"\\.\pipe\M2Shelf-mpv-{token}");
-        let child = Command::new(executable)
-            .arg(format!("--input-ipc-server={pipe}"))
+        let mut command = Command::new(executable);
+        command.arg(format!("--input-ipc-server={pipe}"));
+        if let Some(sec) = resume_seconds.filter(|s| s.is_finite() && *s > 0.5) {
+            command.arg(format!("--start={sec:.1}"));
+        }
+        let child = command
             .arg("--")
             .arg(&media.absolute_path)
             .stdin(Stdio::null())
@@ -405,6 +648,71 @@ impl Monitor {
                     Ok(()) => emit(PlaybackEvent::Ended { session_id }),
                     Err(reason) => emit(PlaybackEvent::Unavailable { session_id, reason }),
                 }
+            }
+        });
+        Ok(())
+    }
+
+    fn launch_mpc(
+        &self,
+        db: &Database,
+        executable: &Path,
+        media: &MediaFile,
+        resume_seconds: Option<f64>,
+        emit: Arc<dyn Fn(PlaybackEvent) + Send + Sync>,
+    ) -> AppResult<()> {
+        use std::process::{Command, Stdio};
+        player::validate_playback(executable, Path::new(&media.absolute_path))?;
+        let (root, path): (i64, String) = db.read_snapshot(|c| {
+            crate::db::ensure_node_visible_conn(c, media.node_id)?;
+            c.query_row(
+                "SELECT r.id,r.path FROM library_roots r JOIN nodes n ON n.library_root_id=r.id WHERE n.id=?1",
+                [media.node_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        let mut command = Command::new(executable);
+        command.arg(&media.absolute_path);
+        if let Some(sec) = resume_seconds.filter(|s| s.is_finite() && *s > 0.5) {
+            let ms = (sec * 1000.0).round() as u64;
+            command.arg("/start").arg(ms.to_string());
+        }
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动播放器失败：{e}"))?;
+        let token = uuid::Uuid::new_v4().to_string();
+        let session_id = {
+            let mut active = self.active.lock().map_err(|_| "PLAYER_STATE_FAILED")?;
+            let session_id = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+            *active = Some(token.clone());
+            session_id
+        };
+        emit(PlaybackEvent::Started { session_id });
+        let initial_file = media.id;
+        let active = self.active.clone();
+        let database = db.clone();
+        tauri::async_runtime::spawn(async move {
+            windows::observe_mpc(
+                child,
+                database,
+                root,
+                path,
+                token.clone(),
+                active.clone(),
+                emit.clone(),
+                initial_file,
+                session_id,
+            )
+            .await;
+            if active
+                .lock()
+                .is_ok_and(|s| s.as_deref() == Some(token.as_str()))
+            {
+                emit(PlaybackEvent::Ended { session_id });
             }
         });
         Ok(())
@@ -466,6 +774,9 @@ mod windows {
         screenshot_setting: Option<String>,
         current_cwd: String,
         heartbeat: Instant,
+        current_time_pos: Option<f64>,
+        current_duration: Option<f64>,
+        last_position_save: Instant,
         timing: Timing,
     }
     impl Session {
@@ -536,7 +847,35 @@ mod windows {
                 sleep(Duration::from_millis(40)).await;
             }
         }
+        async fn flush_position(&mut self, force: bool) {
+            if !self.current() {
+                return;
+            }
+            if !force && self.last_position_save.elapsed() < Duration::from_secs(3) {
+                return;
+            }
+            let Some((file_id, _)) = self.last_file else {
+                return;
+            };
+            let Some(pos) = self.current_time_pos else {
+                return;
+            };
+            let dur = self.current_duration.unwrap_or(0.0);
+            self.last_position_save = Instant::now();
+            let db = self.db.clone();
+            let gate = self.active.clone();
+            let token = self.token.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let guard = gate.lock().map_err(|_| "PLAYER_STATE_FAILED")?;
+                if guard.as_deref() != Some(token.as_str()) {
+                    return Ok(false);
+                }
+                save_position(&db, file_id, pos, dur)
+            })
+            .await;
+        }
         async fn finish_window(&mut self) {
+            self.flush_position(true).await;
             if let Some(id) = self.playback_window.take() {
                 let db = self.db.clone();
                 let token = self.token.clone();
@@ -681,7 +1020,10 @@ mod windows {
             let mut recovery_snapshot = recovering;
             let observed = send(
                 pipe,
-                vec![json!({"command":["observe_property",91,"time-pos"]})],
+                vec![
+                    json!({"command":["observe_property",91,"time-pos"]}),
+                    json!({"command":["observe_property",92,"duration"]}),
+                ],
             )
             .await
             .is_ok();
@@ -755,11 +1097,45 @@ mod windows {
                     if self.receive_screenshot_setting(&packet, pipe).await {
                         continue;
                     }
+                    if packet.get("event").and_then(Value::as_str) == Some("property-change") {
+                        match packet.get("id").and_then(Value::as_u64) {
+                            Some(91) => {
+                                if let Some(pos) = packet
+                                    .get("data")
+                                    .and_then(Value::as_f64)
+                                    .filter(|v| v.is_finite() && *v >= 0.0)
+                                {
+                                    self.current_time_pos = Some(pos);
+                                    self.flush_position(false).await;
+                                }
+                            }
+                            Some(92) => {
+                                if let Some(dur) = packet
+                                    .get("data")
+                                    .and_then(Value::as_f64)
+                                    .filter(|v| v.is_finite() && *v > 0.0)
+                                {
+                                    self.current_duration = Some(dur);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     if matches!(
                         packet.get("event").and_then(Value::as_str),
                         Some("start-file" | "end-file")
                     ) {
+                        let is_eof = packet.get("event").and_then(Value::as_str)
+                            == Some("end-file")
+                            && packet.get("reason").and_then(Value::as_str) == Some("eof");
+                        if is_eof {
+                            // Natural EOF will clear resume position below; avoid writing stale tail position first.
+                            self.current_time_pos = None;
+                            self.current_duration = None;
+                        }
                         self.finish_window().await;
+                        self.current_time_pos = None;
+                        self.current_duration = None;
                     }
                     match self.protocol.receive(packet) {
                         Action::None => {}
@@ -768,6 +1144,20 @@ mod windows {
                             let paths = indexed_paths(&file, &cwd);
                             if !paths.is_empty() && self.last_reported.as_ref() == Some(&paths) {
                                 if let Some((file_id, owner_node_id)) = self.last_file {
+                                    self.current_time_pos = None;
+                                    self.current_duration = None;
+                                    let db = self.db.clone();
+                                    let gate = self.active.clone();
+                                    let token = self.token.clone();
+                                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                                        let guard =
+                                            gate.lock().map_err(|_| "PLAYER_STATE_FAILED")?;
+                                        if guard.as_deref() != Some(token.as_str()) {
+                                            return Ok(());
+                                        }
+                                        clear_position_internal(&db, file_id)
+                                    })
+                                    .await;
                                     // Completion reconciles the existing committed state.
                                     // Never write it twice or undo a manual clear.
                                     self.emit(PlaybackEvent::Finished {
@@ -881,10 +1271,141 @@ mod windows {
             screenshot_setting: None,
             current_cwd: String::new(),
             heartbeat: Instant::now(),
+            current_time_pos: None,
+            current_duration: None,
+            last_position_save: Instant::now(),
             timing: Timing::default(),
         }
         .run()
         .await
+    }
+
+    /// Managed MPC-HC / MPC-BE session monitor using local loopback Web Interface (127.0.0.1:13579).
+    /// Degrades silently if the user has not enabled MPC's Web Interface.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn observe_mpc(
+        mut child: Child,
+        db: Database,
+        root: i64,
+        root_path: String,
+        token: String,
+        active: Arc<Mutex<Option<String>>>,
+        emit: Arc<dyn Fn(PlaybackEvent) + Send + Sync>,
+        initial_file: i64,
+        session_id: u64,
+    ) {
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .ok();
+        let mut connected = false;
+        let mut first = true;
+        let mut last_reported: Option<Vec<String>> = None;
+        let mut last_file: Option<(i64, i64)> = None;
+        let mut finished_emitted = false;
+        loop {
+            sleep(Duration::from_secs(2)).await;
+            let still_active = active
+                .lock()
+                .is_ok_and(|s| s.as_deref() == Some(token.as_str()));
+            if !still_active {
+                break;
+            }
+            let exited = child.try_wait().map(|s| s.is_some()).unwrap_or(true);
+            if exited {
+                break;
+            }
+            let Some(http_client) = client.clone() else {
+                break;
+            };
+            let html = tauri::async_runtime::spawn_blocking(move || {
+                let resp = http_client
+                    .get("http://127.0.0.1:13579/variables.html")
+                    .send()
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let mut body = String::new();
+                use std::io::Read;
+                resp.take(65_536).read_to_string(&mut body).ok()?;
+                Some(body)
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(status) = html.as_deref().and_then(parse_mpc_variables_html) else {
+                continue;
+            };
+            if !connected {
+                connected = true;
+                emit(PlaybackEvent::Connected { session_id });
+            }
+            let paths = indexed_paths(&status.filepath, "");
+            if paths.is_empty() {
+                continue;
+            }
+            if last_reported.as_ref() != Some(&paths) {
+                finished_emitted = false;
+                let db_clone = db.clone();
+                let root_path_clone = root_path.clone();
+                let gate = active.clone();
+                let token_clone = token.clone();
+                let lookup = paths.clone();
+                let skip_initial = first.then_some(initial_file);
+                first = false;
+                let result = tauri::async_runtime::spawn_blocking(move || {
+                    let guard = gate.lock().map_err(|_| "PLAYER_STATE_FAILED")?;
+                    if guard.as_deref() != Some(token_clone.as_str()) {
+                        return Ok(None);
+                    }
+                    db_clone.record_mpv_file(root, &root_path_clone, &lookup, skip_initial)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+                last_reported = Some(paths);
+                last_file = result;
+                if let Some((file_id, owner_node_id)) = result {
+                    emit(PlaybackEvent::File {
+                        session_id,
+                        file_id,
+                        owner_node_id,
+                    });
+                }
+            }
+            if let Some((file_id, owner_node_id)) = last_file {
+                let db_clone = db.clone();
+                let gate = active.clone();
+                let token_clone = token.clone();
+                let pos = status.position_seconds;
+                let dur = status.duration_seconds;
+                let completed = tauri::async_runtime::spawn_blocking(move || {
+                    let guard = gate.lock().map_err(|_| "PLAYER_STATE_FAILED")?;
+                    if guard.as_deref() != Some(token_clone.as_str()) {
+                        return Ok(false);
+                    }
+                    save_position(&db_clone, file_id, pos, dur)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false);
+                let still_current = active
+                    .lock()
+                    .is_ok_and(|s| s.as_deref() == Some(token.as_str()));
+                if completed && still_current && !finished_emitted {
+                    finished_emitted = true;
+                    emit(PlaybackEvent::Finished {
+                        session_id,
+                        file_id,
+                        owner_node_id,
+                    });
+                }
+            }
+        }
     }
     #[cfg(test)]
     mod tests {
@@ -960,6 +1481,9 @@ mod windows {
                 screenshot_setting: None,
                 current_cwd: String::new(),
                 heartbeat: Instant::now(),
+                current_time_pos: None,
+                current_duration: None,
+                last_position_save: Instant::now(),
                 timing: Timing {
                     connect: Duration::from_secs(5),
                     exit: Duration::from_secs(2),
@@ -1370,5 +1894,101 @@ mod tests {
             Some(3)
         );
         command(json!({"command":["quit"]}));
+    }
+
+    #[test]
+    fn parses_mpc_variables_html_and_persists_resume_positions() {
+        let html = r#"
+            <html><body>
+            <p id="filepath">D:\Anime\Frieren &amp; Friends\01.mkv</p>
+            <p id="position">865400</p>
+            <p id="duration">1440000</p>
+            </body></html>
+        "#;
+        let parsed = parse_mpc_variables_html(html).unwrap();
+        assert_eq!(parsed.filepath, r"D:\Anime\Frieren & Friends\01.mkv");
+        assert!((parsed.position_seconds - 865.4).abs() < 0.01);
+        assert!((parsed.duration_seconds - 1440.0).abs() < 0.01);
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::new(temp.path().join("resume.sqlite"));
+        db.migrate().unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO library_roots(path, display_name) VALUES('D:\\V', 'V')",
+            [],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO nodes(library_root_id, absolute_path, folder_name, display_name, node_type) VALUES(?1, 'D:\\V\\A', 'A', 'A', 'WORK')",
+            [root_id],
+        )
+        .unwrap();
+        let node_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_files(node_id, absolute_path, file_name, extension, file_size, modified_at) VALUES(?1, 'D:\\V\\A\\01.mkv', '01.mkv', '.mkv', 100, '2026-01-01T00:00:00Z')",
+            [node_id],
+        )
+        .unwrap();
+        let file_id = conn.last_insert_rowid();
+        drop(conn);
+
+        assert!(!save_position(&db, file_id, 3.0, 1440.0).unwrap());
+        assert!(get_position(&db, file_id).unwrap().is_none());
+
+        assert!(!save_position(&db, file_id, 612.5, 1440.0).unwrap());
+        let saved = get_position(&db, file_id).unwrap().unwrap();
+        assert!((saved.position_seconds - 612.5).abs() < 0.01);
+        assert_eq!(resolve_resume_seconds(&db, file_id, None), Some(612.5));
+        assert_eq!(resolve_resume_seconds(&db, file_id, Some(0.0)), None);
+        assert_eq!(
+            resolve_resume_seconds(&db, file_id, Some(120.0)),
+            Some(120.0)
+        );
+
+        // Passing 90% completion clears the resume position automatically.
+        assert!(save_position(&db, file_id, 1320.0, 1440.0).unwrap());
+        assert!(get_position(&db, file_id).unwrap().is_none());
+
+        // Non-finite or negative positions are safely ignored.
+        assert!(!save_position(&db, file_id, f64::NAN, 1440.0).unwrap());
+        assert!(!save_position(&db, file_id, f64::INFINITY, 1440.0).unwrap());
+        assert!(!save_position(&db, file_id, -10.0, 1440.0).unwrap());
+
+        // Visibility boundary: IGNORED nodes must not leak through list_positions or clear_position.
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO nodes(library_root_id, absolute_path, folder_name, display_name, node_type) VALUES(?1, 'D:\\V\\Hidden', 'Hidden', 'Hidden', 'IGNORED')",
+            [root_id],
+        )
+        .unwrap();
+        let hidden_node = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_files(node_id, absolute_path, file_name, extension, file_size, modified_at) VALUES(?1, 'D:\\V\\Hidden\\02.mkv', '02.mkv', '.mkv', 100, '2026-01-01T00:00:00Z')",
+            [hidden_node],
+        )
+        .unwrap();
+        let hidden_file = conn.last_insert_rowid();
+        drop(conn);
+
+        save_position(&db, file_id, 120.0, 1440.0).unwrap();
+        save_position(&db, hidden_file, 240.0, 1440.0).unwrap();
+        let listed = list_positions(&db, &[file_id, hidden_file]).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].media_file_id, file_id);
+        assert!(clear_position(&db, hidden_file).is_err());
+        assert!(clear_position(&db, file_id).is_ok());
+        assert!(list_positions(&db, &[file_id]).unwrap().is_empty());
+
+        // Malformed MPC HTML edge cases
+        assert!(parse_mpc_variables_html("<html></html>").is_none());
+        assert!(parse_mpc_variables_html("<p id=\"filepath\"></p>").is_none());
+        assert!(parse_mpc_variables_html("<p id=\"filepath\">a\0b.mkv</p>").is_none());
+        let no_numbers =
+            parse_mpc_variables_html("<p id=\"filepath\">D:\\V\\A\\01.mkv</p><p id=\"position\">NaN</p><p id=\"duration\">-5</p>")
+                .unwrap();
+        assert_eq!(no_numbers.position_seconds, 0.0);
+        assert_eq!(no_numbers.duration_seconds, 0.0);
     }
 }

@@ -3,16 +3,14 @@
 .studio-switch {
   display: flex;
   align-items: stretch;
-  flex-wrap: nowrap;
-  gap: 24px;
+  flex-wrap: wrap;
+  gap: 0 20px;
   min-inline-size: 0;
   max-inline-size: 100%;
   margin: 14px 0;
   padding: 0;
   border: 0;
   border-block-end: 1px solid var(--border-subtle);
-  overflow-x: auto;
-  scrollbar-width: thin;
 }
 .media-kind-tabs { width: 100%; }
 :is(.media-kind-tabs, .studio-switch) > button {
@@ -22,10 +20,10 @@
   justify-content: center;
   flex: 0 0 auto;
   gap: 7px;
-  min-block-size: 42px;
+  min-block-size: 38px;
   min-inline-size: 24px;
   margin: 0;
-  padding: 9px 0 11px;
+  padding: 7px 0 9px;
   border: 0;
   border-radius: 0;
   color: var(--text-muted);
@@ -54,7 +52,7 @@
   :is(.media-kind-tabs, .studio-switch) > button[aria-selected="true"]::after { border-block-end-color: Highlight; }
 }
 @media (max-width: 1100px) {
-  .media-kind-tabs, .studio-switch { gap: 20px; }
+  .media-kind-tabs, .studio-switch { gap: 0 14px; }
   .video-tabs-heading { flex-wrap: wrap; gap: 0 16px; }
   .video-tabs-heading > small { padding-block: 8px; }
 }

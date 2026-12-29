@@ -164,8 +164,8 @@ fn strip_extension(raw: &str) -> &str {
     match raw.rsplit_once('.') {
         Some((stem, ext))
             if [
-                "mkv", "mp4", "avi", "m2ts", "ts", "mov", "wmv", "webm", "cbz", "pdf", "epub",
-                "txt", "mobi", "azw3", "jpg", "jpeg", "png", "webp",
+                "mkv", "mp4", "avi", "m2ts", "ts", "mov", "wmv", "webm", "cbz", "cb7", "pdf",
+                "epub", "txt", "mobi", "azw3", "jpg", "jpeg", "png", "webp",
             ]
             .contains(&ext.to_ascii_lowercase().as_str()) =>
         {
@@ -477,7 +477,10 @@ fn explicit_season_episodes_normalized(normalized: &str) -> Option<(u16, Vec<u16
     static RANGE: OnceLock<Regex> = OnceLock::new();
     let c = re(&RANGE, r"(?i)(?:^|[^\p{L}\p{N}])S(?P<s>\d{1,2})[ ._-]*E(?P<f>\d{1,4})(?:[ ._]*(?:-E?|E)(?P<l>\d{1,4}))?(?:$|[^\d])").captures(normalized)?;
     let first = c.name("f")?.as_str().parse::<u16>().ok()?;
-    let last = c.name("l").and_then(|v| v.as_str().parse::<u16>().ok()).unwrap_or(first);
+    let last = c
+        .name("l")
+        .and_then(|v| v.as_str().parse::<u16>().ok())
+        .unwrap_or(first);
     let episodes = if first > 0 && last >= first && last - first <= 20 {
         (first..=last).collect()
     } else {
@@ -540,18 +543,41 @@ mod tests {
     use super::*;
     #[test]
     fn season_probe_is_conservative_for_existing_video_grammar() {
-        for name in ["Show S00E01.mkv", "Show 0x01.mkv", "Ｓｈｏｗ ０ｘ０１.mkv", "Show S01E01.mkv", "Show 第十二集.mkv"] {
+        for name in [
+            "Show S00E01.mkv",
+            "Show 0x01.mkv",
+            "Ｓｈｏｗ ０ｘ０１.mkv",
+            "Show S01E01.mkv",
+            "Show 第十二集.mkv",
+        ] {
             assert!(has_season_episode_label(name), "{name}");
         }
         for name in ["Show [01] [1080p].mkv", "Show EP01.mkv", "Show 2026.mkv"] {
             assert!(!has_season_episode_label(name), "{name}");
-            assert!(watch_episodes(name, Kind::Animation).season.is_none(), "{name}");
+            assert!(
+                watch_episodes(name, Kind::Animation).season.is_none(),
+                "{name}"
+            );
         }
     }
     #[test]
     fn shared_explicit_episode_projection_matches_full_watch_grammar() {
-        for name in ["Show S01E01.mkv","Show S00E02.mkv","Special A S01E001.mkv","Show S02E01-E03.mkv","Ｓｈｏｗ Ｓ０１Ｅ０１.mkv","Show S01E00.mkv","Show S01E01-E99.mkv"] {
-            let (season,episodes)=explicit_season_episodes(name).unwrap();let full=watch_episodes(name,Kind::Animation);assert_eq!((Some(season),episodes),(full.season,full.episodes),"{name}");
+        for name in [
+            "Show S01E01.mkv",
+            "Show S00E02.mkv",
+            "Special A S01E001.mkv",
+            "Show S02E01-E03.mkv",
+            "Ｓｈｏｗ Ｓ０１Ｅ０１.mkv",
+            "Show S01E00.mkv",
+            "Show S01E01-E99.mkv",
+        ] {
+            let (season, episodes) = explicit_season_episodes(name).unwrap();
+            let full = watch_episodes(name, Kind::Animation);
+            assert_eq!(
+                (Some(season), episodes),
+                (full.season, full.episodes),
+                "{name}"
+            );
         }
         assert!(explicit_season_episodes("Show [01].mkv").is_none());
     }

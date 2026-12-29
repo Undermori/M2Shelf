@@ -1,7 +1,25 @@
 import type { LibraryRoot } from "../types/media";
 import brandMark from "../../src-tauri/icons/icon.png";
-import { Icon } from "./Icon";
+import { Icon, type IconName } from "./Icon";
 import { useI18n } from "../lib/i18n";
+
+function rootIconName(root: LibraryRoot): IconName {
+  if (root.hiddenFromAll) return "eye-off";
+  switch (root.mediaKind) {
+    case "ANIMATION":
+    case "LIVE_ACTION":
+    case "VIDEO":
+      return "work";
+    case "COMIC":
+    case "EBOOK":
+    case "DOUJIN":
+      return "book";
+    case "ARTBOOK":
+      return "image";
+    default:
+      return "folder";
+  }
+}
 
 export type AppPage = "all" | "library" | "organize" | "search" | "recent" | "favorites" | "settings";
 
@@ -64,14 +82,14 @@ export function Sidebar({ page, roots, selectedRootId, loading, onNavigate, onSe
               aria-label={`${root.displayName} · ${root.path}${root.hiddenFromAll ? ` · ${t("library.hiddenFromAll")}` : ""}`}
               type="button"
             >
-              <Icon name={root.hiddenFromAll ? "eye-off" : "folder"} />
+              <Icon name={rootIconName(root)} />
               <span><strong>{root.displayName}</strong></span>
             </button>{root.scanHealth && !root.scanHealth.warningsIgnored && ["PARTIAL", "FAILED"].includes(root.scanHealth.outcome) && <button className="root-scan-warning" onClick={() => onNavigate("settings")} title={`${root.displayName}: ${t("health.showDetails")}`} aria-label={`${root.displayName}: ${t("health.showDetails")}`} type="button"><Icon name="warning" /></button>}</div>
           ))}
         </div>
       </nav>
 
-      <div className="sidebar-project-count" aria-live="polite"><strong>{number(projectCount)}</strong><span>{t("sidebar.projectUnit")}</span></div>
+      <div className="sidebar-project-count" aria-live="polite"><small>{t("sidebar.totalLabel")}</small><strong>{number(projectCount)}</strong><span>{t("sidebar.projectUnit")}</span></div>
       <button className={`nav-item sidebar-settings ${page === "settings" ? "is-active" : ""}`} onClick={() => onNavigate("settings")} type="button">
         <Icon name="settings" /><span>{t("sidebar.settings")}</span>
       </button>

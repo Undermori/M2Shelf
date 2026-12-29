@@ -4,6 +4,7 @@ import {api} from '../lib/api';
 import {formatBytes, formatDate} from '../lib/format';
 import {useI18n, type MessageKey} from '../lib/i18n';
 import {
+  loadPdfPageColorAdapt,
   loadPdfReaderSkin,
   PDF_READER_SKIN_ORDER,
   READING_SKIN_CHANGE_EVENT,
@@ -194,8 +195,9 @@ function PdfPreviewStage({
   }
   if (loading) return <div className="wb-quicklook-fallback"><p role="status">{v2.pdfLoading}</p></div>;
   const hasSkin = skin !== 'ORIGINAL';
-  const isLightPaper = ['PAPER', 'SEPIA', 'SOLARIZED', 'GREEN'].includes(skin);
-  const isDarkSkin = ['DUSK', 'NORD', 'NIGHT'].includes(skin);
+  const adaptPage = loadPdfPageColorAdapt();
+  const isLightPaper = adaptPage && ['PAPER', 'SEPIA', 'SOLARIZED', 'GREEN'].includes(skin);
+  const isDarkSkin = adaptPage && ['DUSK', 'NORD', 'NIGHT'].includes(skin);
   return (
     <div
       className={`wb-quicklook-pdf${hasSkin ? ' has-reading-skin' : ''}${isDarkSkin ? ' is-pdf-dark-skin' : ''}`}

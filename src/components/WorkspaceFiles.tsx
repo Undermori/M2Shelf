@@ -1,5 +1,13 @@
-import {useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEvent} from 'react';
+import {useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent} from 'react';
+import {isTauri} from '@tauri-apps/api/core';
 import {notifyToast} from '../lib/toast';
+import {
+  audioPlayer,
+  isCueExtension,
+  isPreviewableAudioExtension,
+  trackSourceKey,
+  type AudioTrack,
+} from '../lib/audioPlayer';
 import {useWorkbenchRaster, workbenchThumbCache} from '../lib/workbenchThumbCache';
 import {api, chooseWorkspaceDirectory} from '../lib/api';
 import {formatBytes, formatDate} from '../lib/format';
@@ -231,6 +239,11 @@ export function WorkspaceFiles({
 
   const [quickLookKey, setQuickLookKey] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{x: number; y: number; entry: WorkspaceEntry} | null>(null);
+  const [folderContextMenu, setFolderContextMenu] = useState<{
+    x: number;
+    y: number;
+    folder: WorkspaceFolder;
+  } | null>(null);
   const [coverModal, setCoverModal] = useState<{
     entry: WorkspaceEntry;
     folderId: number;
@@ -666,7 +679,7 @@ export function WorkspaceFiles({
 
   const parent = () => navigate(locationRef.current.relativeDir.split('/').slice(0, -1).join('/'), 'parent');
   const crumbs = [
-    {name: '/', relativePath: ''},
+    {name: folder?.alias || v2.rootFolder, relativePath: ''},
     ...relativeDir
       .split('/')
       .filter(Boolean)
@@ -761,6 +774,14 @@ export function WorkspaceFiles({
       return;
     }
     if (fid == null) return;
+    if (entry.kind === 'AUDIO' && isPreviewableAudioExtension(entry.extension) && isTauri()) {
+      playWorkspaceAudio(entry);
+      return;
+    }
+    if (isCueExtension(entry.extension) && isTauri()) {
+      playWorkspaceCue(entry);
+      return;
+    }
     // Double-click images opens built-in QuickLook; PSD/project/docs open in default app (and Space previews them).
     if (entry.kind === 'IMAGE') {
       setQuickLookKey(entryUniqueKey(entry, fid));
@@ -1083,9 +1104,72 @@ export function WorkspaceFiles({
       }
     });
 
+  const audioSnap = useSyncExternalStore(
+    audioPlayer.subscribe,
+    audioPlayer.getSnapshot,
+    audioPlayer.getSnapshot,
+  );
+  const playingAudioKey = audioSnap.queue[audioSnap.index]
+    ? trackSourceKey(audioSnap.queue[audioSnap.index])
+    : null;
+
+  const isPlayableAudioEntry = (entry: WorkspaceEntry) =>
+    entry.kind === 'AUDIO' && isPreviewableAudioExtension(entry.extension);
+
+  const toWorkspaceAudioTrack = (entry: WorkspaceEntry): AudioTrack | null => {
+    const fid = resolveFolderId(entry);
+    if (fid == null) return null;
+    const folderLabel = entry.folderAlias ?? folder?.alias ?? '';
+    return {
+      sourceKind: 'WORKSPACE',
+      folderId: fid,
+      relativePath: entry.relativePath,
+      title: entry.fileName.replace(/\.[^.]+$/, '') || entry.fileName,
+      extension: entry.extension,
+      fileSize: entry.fileSize,
+      sourceLabel: folderLabel,
+    };
+  };
+
+  const playableAudioTracks = useMemo<AudioTrack[]>(() => {
+    const list: AudioTrack[] = [];
+    for (const item of filtered) {
+      if (isPlayableAudioEntry(item)) {
+        const track = toWorkspaceAudioTrack(item);
+        if (track) list.push(track);
+      }
+    }
+    return list;
+  }, [filtered, folderId, folder?.alias]);
+
+  const playWorkspaceAudio = (entry: WorkspaceEntry) => {
+    const target = toWorkspaceAudioTrack(entry);
+    if (!target) return;
+    const key = trackSourceKey(target);
+    const idx = playableAudioTracks.findIndex(item => trackSourceKey(item) === key);
+    if (idx >= 0) {
+      audioPlayer.playOrToggle(playableAudioTracks, idx);
+    } else {
+      audioPlayer.playOrToggle([target], 0);
+    }
+  };
+
+  const playWorkspaceCue = (entry: WorkspaceEntry) => {
+    const fid = resolveFolderId(entry);
+    if (fid == null) return;
+    const folderLabel = entry.folderAlias ?? folder?.alias ?? '';
+    void audioPlayer
+      .playCueFile(
+        {sourceKind: 'WORKSPACE', folderId: fid, relativePath: entry.relativePath},
+        folderLabel,
+      )
+      .catch(() => openDefaultApp(entry));
+  };
+
   const openContextMenu = (event: MouseEvent, entry: WorkspaceEntry) => {
     event.preventDefault();
     event.stopPropagation();
+    setFolderContextMenu(null);
     const key = entryUniqueKey(entry, folderId);
     if (!multiSelected.has(key)) {
       setSelected(key);
@@ -1100,20 +1184,64 @@ export function WorkspaceFiles({
     const {entry} = contextMenu;
     const isFile = entry.kind !== 'FOLDER';
     const isVisual = entry.kind === 'IMAGE' || entry.kind === 'PSD' || entry.kind === 'VIDEO';
+    const isAudio = isPlayableAudioEntry(entry);
+    const isCue = isCueExtension(entry.extension);
     const actions: WorkbenchMenuAction[] = [];
-    if (isFile) {
+    if (isAudio) {
+      const wsTrack = toWorkspaceAudioTrack(entry);
+      const isActiveTrack = wsTrack != null && playingAudioKey === trackSourceKey(wsTrack);
       actions.push({
-        id: 'quicklook',
-        label: v2.quickLook,
-        icon: 'search',
-        shortcut: 'Space',
-        onSelect: () => setQuickLookKey(entryUniqueKey(entry, folderId)),
+        id: 'play-audio',
+        label: isActiveTrack && audioSnap.playing ? t('audio.pause') : t('audio.play'),
+        icon: isActiveTrack && audioSnap.playing ? 'pause' : 'play',
+        shortcut: 'Enter',
+        onSelect: () => playWorkspaceAudio(entry),
       });
+      if (wsTrack) {
+        actions.push({
+          id: 'play-audio-next',
+          label: t('audio.playNext'),
+          icon: 'queue',
+          onSelect: () => {
+            audioPlayer.enqueueNext(wsTrack);
+            notifyToast('success', t('audio.addedToQueue'));
+          },
+        });
+        actions.push({
+          id: 'append-audio-queue',
+          label: t('audio.addToQueue'),
+          icon: 'plus',
+          onSelect: () => {
+            audioPlayer.appendQueue([wsTrack]);
+            notifyToast('success', t('audio.addedToQueue'));
+          },
+        });
+      }
+    } else if (isCue) {
+      actions.push({
+        id: 'play-cue',
+        label: t('audio.playAll'),
+        icon: 'play',
+        shortcut: 'Enter',
+        onSelect: () => playWorkspaceCue(entry),
+      });
+    }
+    if (isFile) {
+      if (!isAudio) {
+        actions.push({
+          id: 'quicklook',
+          label: v2.quickLook,
+          icon: 'search',
+          shortcut: 'Space',
+          onSelect: () => setQuickLookKey(entryUniqueKey(entry, folderId)),
+        });
+      }
       actions.push({
         id: 'open',
         label: entry.kind === 'VIDEO' ? v2.playVideo : copy.open,
         icon: entry.kind === 'VIDEO' ? 'play' : entry.canOpenDefault ? 'external' : 'shield',
-        shortcut: 'Enter',
+        shortcut: isAudio || isCue ? undefined : 'Enter',
+        dividerBefore: isAudio || isCue,
         disabled: !entry.canOpenDefault,
         onSelect: () => openDefaultApp(entry),
       });
@@ -1172,10 +1300,95 @@ export function WorkspaceFiles({
     return actions;
   }, [contextMenu, folderId, copy, v2, t]);
 
+  const togglePinFolder = (item: WorkspaceFolder) => {
+    const nextPinned = !item.pinned;
+    void run(async () => {
+      const token = ++folderGeneration.current;
+      if (typeof api.setWorkspaceFolderPinned === 'function') {
+        const rows = await api.setWorkspaceFolderPinned(item.id, nextPinned);
+        if (alive.current && token === folderGeneration.current) {
+          setFolders(rows);
+          notifyToast('success', nextPinned ? v2.folderPinned : v2.folderUnpinned);
+        }
+        return;
+      }
+      if (alive.current && token === folderGeneration.current) {
+        setFolders(current => {
+          const updated = current.map(f => (f.id === item.id ? {...f, pinned: nextPinned} : f));
+          const pinned = updated.filter(f => f.pinned);
+          const unpinned = updated.filter(f => !f.pinned);
+          if (nextPinned) {
+            const targetRow = pinned.find(f => f.id === item.id)!;
+            return [targetRow, ...pinned.filter(f => f.id !== item.id), ...unpinned];
+          }
+          return [...pinned, ...unpinned];
+        });
+        notifyToast('success', nextPinned ? v2.folderPinned : v2.folderUnpinned);
+      }
+    });
+  };
+
+  const folderContextMenuItems = useMemo<WorkbenchMenuAction[]>(() => {
+    if (!folderContextMenu) return [];
+    const targetFolder = folderContextMenu.folder;
+    return [
+      {
+        id: 'pin-folder',
+        label: targetFolder.pinned ? v2.unpinFolder : v2.pinFolder,
+        icon: 'pin',
+        onSelect: () => togglePinFolder(targetFolder),
+      },
+      {
+        id: 'edit-folder',
+        label: copy.manage,
+        icon: 'edit',
+        onSelect: () => {
+          setManage(true);
+          setEditing(targetFolder);
+        },
+      },
+      {
+        id: 'reveal-folder',
+        label: v2.openCurrentFolder,
+        icon: 'folder-open',
+        onSelect: () =>
+          void runFileAction(`reveal-dir:${targetFolder.id}`, () =>
+            api.revealWorkspaceFile(targetFolder.id, ''),
+          ),
+      },
+      {
+        id: 'remove-folder',
+        label: copy.remove,
+        icon: 'trash',
+        danger: true,
+        dividerBefore: true,
+        onSelect: () => setRemove(targetFolder),
+      },
+    ];
+  }, [folderContextMenu, copy, v2, locked]);
+
   const entryActions = (entry: WorkspaceEntry) => {
     const isFile = entry.kind !== 'FOLDER';
+    const isAudio = isPlayableAudioEntry(entry);
+    const fid = resolveFolderId(entry);
+    const isPlayingThis = isAudio && fid != null && playingAudioKey === `ws:${fid}:${entry.relativePath}`;
     return (
       <div className="workspace-entry-actions">
+        {isAudio && (
+          <button
+            className={`icon-button wb-audio-play-btn${isPlayingThis ? ' is-playing' : ''}`}
+            type="button"
+            disabled={busy}
+            title={isPlayingThis && audioSnap.playing ? t('audio.pause') : t('audio.play')}
+            aria-label={`${isPlayingThis && audioSnap.playing ? t('audio.pause') : t('audio.play')}: ${entry.fileName}`}
+            onClick={e => {
+              e.stopPropagation();
+              playWorkspaceAudio(entry);
+            }}
+          >
+            <Icon name={isPlayingThis && audioSnap.playing ? 'pause' : 'play'} />
+          </button>
+        )}
         {isFile && (
           <button
             className="icon-button"
@@ -1258,20 +1471,60 @@ export function WorkspaceFiles({
             </button>
           </div>
           <div className="wb-sidebar-group wb-sidebar-folders">
-            <span className="wb-sidebar-heading">{v2.sidebarFolders} ({folders.length})</span>
-            {folders.map(item => (
+            <div className="wb-sidebar-heading-row">
+              <span className="wb-sidebar-heading">{v2.sidebarFolders} ({folders.length})</span>
               <button
-                key={item.id}
                 type="button"
-                className={`wb-sidebar-item${!virtualMode && folderId === item.id ? ' is-active' : ''}`}
-                aria-current={!virtualMode && folderId === item.id ? 'page' : undefined}
-                title={item.path}
-                onClick={() => chooseFolder(item.id)}
+                className="icon-button wb-sidebar-add-btn"
+                aria-label={copy.import}
+                title={copy.import}
+                disabled={locked}
+                onClick={importFolder}
               >
-                <Icon name={item.target ? 'work' : 'folder'} />
-                <span className="wb-sidebar-label">{item.alias}</span>
+                <Icon name="plus" />
               </button>
-            ))}
+            </div>
+            {folders.map(item => {
+              const isCurrent = !virtualMode && folderId === item.id;
+              const pinLabel = item.pinned ? v2.unpinFolder : v2.pinFolder;
+              return (
+                <div
+                  key={item.id}
+                  className={`wb-sidebar-folder-row${isCurrent ? ' is-active' : ''}${item.pinned ? ' is-pinned' : ''}`}
+                  onContextMenu={event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setContextMenu(null);
+                    setFolderContextMenu({x: event.clientX, y: event.clientY, folder: item});
+                  }}
+                >
+                  <button
+                    type="button"
+                    className={`wb-sidebar-item${isCurrent ? ' is-active' : ''}`}
+                    aria-current={isCurrent ? 'page' : undefined}
+                    title={item.path}
+                    onClick={() => chooseFolder(item.id)}
+                  >
+                    <Icon name={item.target ? 'work' : 'folder'} />
+                    <span className="wb-sidebar-label">{item.alias}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`wb-sidebar-pin-btn${item.pinned ? ' is-pinned' : ''}`}
+                    aria-pressed={Boolean(item.pinned)}
+                    aria-label={`${pinLabel}: ${item.alias}`}
+                    title={pinLabel}
+                    disabled={locked}
+                    onClick={event => {
+                      event.stopPropagation();
+                      togglePinFolder(item);
+                    }}
+                  >
+                    <Icon name="pin" />
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </aside>
       )}
@@ -1292,31 +1545,55 @@ export function WorkspaceFiles({
                   <Icon name="list" />
                 </button>
               )}
-              <Select
-                aria-label={copy.choose}
-                value={virtualMode ? '' : folderId ?? ''}
-                disabled={locked || (foldersReady && !folders.length)}
-                onChange={event => {
-                  if (event.target.value) chooseFolder(Number(event.target.value));
-                }}
-              >
-                {(!folders.length || virtualMode) && (
-                  <option value="">
-                    {virtualMode === 'STARRED'
-                      ? v2.virtualStarred
-                      : virtualMode === 'RECENT_PROJECTS'
-                        ? v2.virtualRecent
-                        : virtualMode === 'SEARCH'
-                          ? v2.virtualSearch
-                          : copy.choose}
-                  </option>
-                )}
-                {folders.map(item => (
-                  <option key={item.id} value={item.id}>
-                    {item.alias}
-                  </option>
-                ))}
-              </Select>
+              {sidebarOpen && folders.length > 0 ? (
+                <h2 className="wb-current-folder-heading" title={virtualMode ? undefined : folder?.path}>
+                  {virtualMode === 'STARRED'
+                    ? v2.virtualStarred
+                    : virtualMode === 'RECENT_PROJECTS'
+                      ? v2.virtualRecent
+                      : virtualMode === 'SEARCH'
+                        ? v2.virtualSearch
+                        : folder?.alias ?? copy.choose}
+                </h2>
+              ) : (
+                <Select
+                  aria-label={copy.choose}
+                  value={virtualMode ? '' : folderId ?? ''}
+                  disabled={locked || (foldersReady && !folders.length)}
+                  onChange={event => {
+                    if (event.target.value) chooseFolder(Number(event.target.value));
+                  }}
+                >
+                  {(!folders.length || virtualMode) && (
+                    <option value="">
+                      {virtualMode === 'STARRED'
+                        ? v2.virtualStarred
+                        : virtualMode === 'RECENT_PROJECTS'
+                          ? v2.virtualRecent
+                          : virtualMode === 'SEARCH'
+                            ? v2.virtualSearch
+                            : copy.choose}
+                    </option>
+                  )}
+                  {folders.map(item => (
+                    <option key={item.id} value={item.id}>
+                      {item.alias}
+                    </option>
+                  ))}
+                </Select>
+              )}
+              {folders.length > 0 && !sidebarOpen && (
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label={copy.import}
+                  title={copy.import}
+                  disabled={locked}
+                  onClick={importFolder}
+                >
+                  <Icon name="plus" />
+                </button>
+              )}
             </div>
             <div className="studio-toolbar-actions">
               {!virtualMode && folder?.target && (
@@ -1358,6 +1635,23 @@ export function WorkspaceFiles({
                   )}
                 </>
               )}
+              {!virtualMode && folderId !== null && (
+                <button
+                  className="button secondary studio-compact-action"
+                  type="button"
+                  aria-label={v2.openCurrentFolder}
+                  title={v2.openCurrentFolder}
+                  disabled={busy}
+                  onClick={() =>
+                    void runFileAction(`reveal-dir:${folderId}:${relativeDir}`, () =>
+                      api.revealWorkspaceFile(folderId, relativeDir),
+                    )
+                  }
+                >
+                  <Icon name="folder-open" />
+                  <span>{v2.openCurrentFolder}</span>
+                </button>
+              )}
               <button
                 className="button secondary studio-compact-action"
                 type="button"
@@ -1385,10 +1679,6 @@ export function WorkspaceFiles({
               >
                 <Icon name="refresh" />
                 <span>{t('studio.refresh')}</span>
-              </button>
-              <button className="button primary" type="button" disabled={locked} onClick={importFolder}>
-                <Icon name="plus" />
-                {copy.import}
               </button>
             </div>
           </div>
@@ -1468,7 +1758,16 @@ export function WorkspaceFiles({
         </div>
 
         {!folders.length && !loading && !failed ? (
-          <EmptyState icon="folder-open" title={copy.empty} />
+          <EmptyState
+            icon="folder-open"
+            title={copy.empty}
+            action={
+              <button className="button primary" type="button" disabled={locked} onClick={importFolder}>
+                <Icon name="plus" />
+                {copy.import}
+              </button>
+            }
+          />
         ) : (
           <>
             {!virtualMode && relativeDir && (
@@ -1487,9 +1786,9 @@ export function WorkspaceFiles({
                   <ol>
                     {crumbs.map((crumb, index) => (
                       <li key={crumb.relativePath}>
+                        {index > 0 && <Icon aria-hidden="true" className="breadcrumb-chevron" name="chevron" />}
                         <a
                           href={`#workspace-${folderId}-${encodeURIComponent(crumb.relativePath)}`}
-                          aria-label={index === 0 ? folder?.alias : undefined}
                           aria-current={index === crumbs.length - 1 ? 'page' : undefined}
                           onClick={event => {
                             event.preventDefault();
@@ -1522,20 +1821,16 @@ export function WorkspaceFiles({
                 ))}
               </div>
               <div className="wb-filters-extra">
-                {!virtualMode && folderId !== null && (
+                {playableAudioTracks.length > 0 && (
                   <button
                     type="button"
-                    className="button ghost wb-filter-pill"
+                    className="button ghost wb-filter-pill wb-play-all-audio"
                     disabled={busy}
-                    title={v2.openCurrentFolder}
-                    onClick={() =>
-                      void runFileAction(`reveal-dir:${folderId}:${relativeDir}`, () =>
-                        api.revealWorkspaceFile(folderId, relativeDir),
-                      )
-                    }
+                    title={t('audio.playAll')}
+                    onClick={() => audioPlayer.playQueue(playableAudioTracks, 0)}
                   >
-                    <Icon name="folder-open" />
-                    <span>{v2.openCurrentFolder}</span>
+                    <Icon name="play" />
+                    <span>{t('audio.playAll')}</span>
                   </button>
                 )}
                 {virtualMode !== 'STARRED' && (
@@ -1634,7 +1929,7 @@ export function WorkspaceFiles({
                       {...(entry.kind !== 'FOLDER' ? drag.bind(entry) : {})}
                       key={key}
                       data-kind={entry.kind}
-                      className={`workspace-card${isSelectedKey(key) ? ' is-selected' : ''}${entry.starred ? ' is-starred' : ''}`}
+                      className={`workspace-card${isSelectedKey(key) ? ' is-selected' : ''}${entry.starred ? ' is-starred' : ''}${isPlayableAudioEntry(entry) && playingAudioKey === `ws:${entryFid}:${entry.relativePath}` ? ' is-audio-playing' : ''}`}
                       onContextMenu={e => openContextMenu(e, entry)}
                     >
                       <button
@@ -1777,7 +2072,7 @@ export function WorkspaceFiles({
                           {...(entry.kind !== 'FOLDER' ? drag.bind(entry) : {})}
                           key={key}
                           data-kind={entry.kind}
-                          className={isSelectedKey(key) ? 'is-selected' : undefined}
+                          className={`${isSelectedKey(key) ? 'is-selected' : ''}${isPlayableAudioEntry(entry) && playingAudioKey === `ws:${resolveFolderId(entry) ?? 0}:${entry.relativePath}` ? ' is-audio-playing' : ''}`.trim() || undefined}
                           onContextMenu={e => openContextMenu(e, entry)}
                           onClick={event => {
                             if (event.target instanceof Element && event.target.closest('button,a')) return;
@@ -1865,6 +2160,16 @@ export function WorkspaceFiles({
         />
       )}
 
+      {active && folderContextMenu && (
+        <WorkbenchContextMenu
+          x={folderContextMenu.x}
+          y={folderContextMenu.y}
+          label={folderContextMenu.folder.alias}
+          items={folderContextMenuItems}
+          onClose={() => setFolderContextMenu(null)}
+        />
+      )}
+
       {active && quickLookEntry && quickLookFolderId !== null && (
         <WorkspaceQuickLook
           entry={quickLookEntry}
@@ -1918,21 +2223,50 @@ export function WorkspaceFiles({
       {active && manage && !editing && (
         <FeatureModal title={copy.manage} onClose={() => setManage(false)} className="workspace-manager">
           <div className="studio-folder-manager-list">
-            {folders.map(item => (
-              <button
-                key={item.id}
-                type="button"
-                className="studio-folder-manager-row"
-                onClick={() => setEditing(item)}
-              >
-                <Icon name="folder" />
-                <span>
-                  <strong>{item.alias}</strong>
-                  <small>{item.path}</small>
-                </span>
-                <Icon name="chevron" />
-              </button>
-            ))}
+            {folders.map(item => {
+              const pinLabel = item.pinned ? v2.unpinFolder : v2.pinFolder;
+              return (
+                <div key={item.id} className="wb-folder-manager-item">
+                  <button
+                    type="button"
+                    className="studio-folder-manager-row"
+                    onClick={() => setEditing(item)}
+                  >
+                    <Icon name="folder" />
+                    <span>
+                      <strong>{item.alias}</strong>
+                      <small>{item.path}</small>
+                    </span>
+                    <Icon name="chevron" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`icon-button wb-folder-manager-pin${item.pinned ? ' is-pinned' : ''}`}
+                    aria-pressed={Boolean(item.pinned)}
+                    aria-label={pinLabel}
+                    title={pinLabel}
+                    disabled={locked}
+                    onClick={() => togglePinFolder(item)}
+                  >
+                    <Icon name="pin" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <div className="wb-folder-manager-footer">
+            <button
+              type="button"
+              className="button secondary"
+              disabled={locked}
+              onClick={() => {
+                setManage(false);
+                importFolder();
+              }}
+            >
+              <Icon name="plus" />
+              {copy.import}
+            </button>
           </div>
         </FeatureModal>
       )}

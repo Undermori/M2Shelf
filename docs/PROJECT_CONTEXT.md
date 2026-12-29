@@ -1,5 +1,25 @@
 # M²Shelf 当前项目上下文
 
+## 2026-12-26 0.5.23 版本准备：阅读器交互、中文检索、续播/试听、笔记联动、Typora 校对工作台与 CB7 支持（schema 40）
+
+- **版本号与发布说明同步**：同步升级 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json`、`tools/portable-key-tool/Cargo.lock` 至 `0.5.23`，并新增四语发布说明 `docs/releases/0.5.23-notes.json`。
+- **数据库与备份迁移（schema 40）**：新增 `src-tauri/migrations/0040_reader_highlights_and_playback_resume.sql`（创建 `book_highlights` 与 `media_playback_positions` 表及索引）；`src-tauri/src/db.rs` 接入迁移、`m2_match` SQLite 自定义函数与 `batched_search_hydration` 兼容；`src-tauri/src/collection_backup.rs` 升至 `SCHEMA = 40` 并保留 `32..=39` 历史备份暂存升级；`tools/smart-mixed-shadow` 与 `scripts/validate_project.py` 同步适配 schema 40。
+- **Rust 原生模块与受控依赖**：
+  - `src-tauri/Cargo.toml` 新增 MSRV 兼容依赖 `pinyin = "0.11"`、`sevenz-rust2 = "0.20"`（MSRV 1.85，匹配项目 `rust-version = "1.88"`）并为 `rusqlite` 开启 `functions` feature。
+  - `src-tauri/src/cjk_search.rs`：实现简繁映射、拼音全拼/首字母/多音字展开、空格多词交集匹配并向 SQLite 注册 `m2_match(text, query)`。
+  - `src-tauri/src/text_books.rs` 与 `comic_reader.rs`：保留 TXT 8192 字节稳定分段不变，提取中英文章回标题作为可读目录章节。
+  - `src-tauri/src/text_reader_settings.rs`：新增 `writing_mode`（`HORIZONTAL` / `VERTICAL_RL`）与 `custom_font_family` 持久化校验，通过 Win32 GDI `EnumFontFamiliesExW` 枚举系统字体（`list_system_fonts`）。
+  - `src-tauri/src/book_highlights.rs`：实现 `list_book_highlights`、`add_book_highlight`、`delete_book_highlight` 及只读跨作品聚合查询 `collect_topic_dossier`（最多 30 部可见作品，单快照汇总笔记、划线与关联截图）。
+  - `src-tauri/src/free_notes.rs`：新增 `open_free_note_external`（校验已登记笔记根、防重解析点及 `.md` 后缀后调用 `open_with_default_application` 移交 Typora 或系统默认编辑器）。
+  - `src-tauri/src/mpv_ipc.rs`：扩展 `launch_at`、`list_playback_positions`、`clear_playback_position`，mpv 托管会话通过 `time-pos`/`duration` 节流写入续播位置并在 >=90% 时自动清理；支持 MPC-HC / MPC-BE `/start {ms}` 启动与本机 `127.0.0.1:13579/variables.html` 进度轮询。
+  - `src-tauri/src/audio_preview.rs`：实现 80 MiB 有界只读音频读取（`read_audio_preview`），单快照验证节点可见性、Root 包含、Windows 句柄路径与音频扩展名白名单；`src-tauri/tauri.conf.json` CSP 新增 `media-src 'self' blob:;`。
+  - `src-tauri/src/comics.rs` / `comic_reader.rs` / `search_filters.rs`：新增 `.cb7`（`archive_pages_cb7_file`、`read_cb7_entry`）内存按需只读支持与路径/条目数/大小防炸弹校验，保持普通 `.zip` 附件语义。
+- **前端界面与交互模块**：
+  - PDF 皮肤解耦：`src/lib/readingSkins.ts` 新增 `loadPdfPageColorAdapt` / `savePdfPageColorAdapt`（默认 `false` 且带无 `localStorage` 内存兜底），更新 `DocumentReaderPage.tsx`、`WorkspaceQuickLook.tsx` 与 `textMessages.ts`。
+  - 阅读器操作与排版：新增 `src/hooks/useReaderPointerNav.ts`，扩展 `ComicReaderPage.tsx`（`coverPageAlone` + 快捷键 `O` + 热区翻页/抓手平移）、`DocumentReaderPage.tsx`（竖排/字体、PDF 轻量 `PdfTextOverlay` 文本层与划词高亮直通工作台笔记/复制引用）、`TextReaderControls.tsx`、`EpubContent.tsx`、`PdfReaderCanvas.tsx`、`SettingsPage.tsx`。
+  - 检索、筛选与书架密度：新增 `src/lib/cjkMatch.ts`、`src/lib/posterDensity.ts`、`src/components/PosterDensityControl.tsx`，改造 `CollectionStateProvider`、`CollectionFilters.tsx`、`PosterGrid.tsx`、`AllResourcesPage.tsx`、`BrowsePage.tsx`、`FavoritesPage.tsx`、`SmartMixedBrowser.tsx`。
+  - 续播、试听、笔记联动与工作台界面对齐：新增 `src/lib/audioPlayer.ts`、`src/components/CdsTrackPanel.tsx`、`src/components/MiniAudioPlayer.tsx`、`src/components/ActiveFilterChips.tsx`、`src/components/WikiLinkSuggest.tsx`、`src/lib/noteProofread.ts`、`src/lib/typoraSnippets.ts`、`src/components/NoteFindReplaceBar.tsx`、`src/components/NoteScriptMetricsBar.tsx`；改造 `MediaFileList.tsx`、`DetailVideoTabs.tsx`、`RecentlyWatchedPage.tsx`（最近打开分类过滤）、`markdownDoc.ts`、`MarkdownDocumentView.tsx`、`MarkdownEditorTools.tsx`、`NoteReadingToolbar.tsx`、`NoteReferenceDrawer.tsx`、`ScreenshotStudio.tsx`、`PrivateNote.tsx`、`UnifiedNotesStudio.tsx`、`WorkspaceFiles.tsx`、`App.tsx` 与 `tabs.css` / `workspace-files.css` / `workbenchStudio.css` / `workbench-v2.css`（面包屑统一 `>` 且修复双斜杠、全站页签自动换行去横滚条、项目文件与截图画廊添加入口移至侧栏标题行 `+` 并统一“添加”文案、截图画廊展开侧栏去重下拉框、笔记侧栏图标统一）；同步更新四语 README 与 `docs/releases/0.5.23-notes.json`、`docs/releases/v0.5.23.md`。
+
 ## 2026-12-13 公开发布 0.5.21
 
 `v0.5.21`（`41a74ac0db8ab18f9313ad3bc6e45344a5807d79`）的 Windows x64 安装包与 Portable 由 GitHub Actions（Run `49088690336`）构建，两项产物均通过 GitHub 官方 Sigstore attestation 校验。经所有者通过加密密钥 U 盘离线签名后，已公开发布 `M2Shelf-Setup-0.5.21-x64.exe`（`bfc7b0f785fba92ddbfd3bd1008e65a3a1c8bef6c5cfea79e5c0b889ec0f5036`，12,028,682 字节）、`M2Shelf-Portable-0.5.21-x64.zip`（`f7b9417b90bcab456db04fb98d69dfb7bf6ec1fe09f2a7368f55628a14b8e93e`，16,113,345 字节）与 `latest.json`（`7014c85f79777bef7f2b7b619e1f463c949655037957fa3d3ed615523cf8a6a0`，4,776 字节）至 `Undermori/M2Shelf` Release；经随包 `M2ShelfUpdater.exe verify` 验签通过，公开 `/releases/latest/download/latest.json` 返回 `0.5.21`，四语 README 与个人博客介绍文档已同步更新。

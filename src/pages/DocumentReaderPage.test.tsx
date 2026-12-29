@@ -15,6 +15,11 @@ const mocks=vi.hoisted(()=>({
  remove:vi.fn(),
  textGet:vi.fn(),
  textSave:vi.fn(),
+ listHighlights:vi.fn(),
+ addHighlight:vi.fn(),
+ removeHighlight:vi.fn(),
+ getNote:vi.fn(),
+ saveNote:vi.fn(),
  pdfConfig:{
   numPages:3,
   pages:[
@@ -28,7 +33,7 @@ const mocks=vi.hoisted(()=>({
  pdfRenderCalls:[] as {page:number;offsetY:number;scale:number;width:number;height:number}[],
  pdfRangeCalls:[] as {begin:number;chunk:Uint8Array|null}[],
 }));
-vi.mock('../lib/api',()=>({api:{readBookDocument:mocks.read,readEpubIllustration:mocks.readIllu,readPdfRange:mocks.readPdfRange,updateComicProgress:mocks.progress,addComicBookmark:mocks.add,removeComicBookmark:mocks.remove,getTextReaderSettings:mocks.textGet,updateTextReaderSettings:mocks.textSave}}));
+vi.mock('../lib/api',()=>({api:{readBookDocument:mocks.read,readEpubIllustration:mocks.readIllu,readPdfRange:mocks.readPdfRange,updateComicProgress:mocks.progress,addComicBookmark:mocks.add,removeComicBookmark:mocks.remove,getTextReaderSettings:mocks.textGet,updateTextReaderSettings:mocks.textSave,listSystemFonts:async()=>['Yu Mincho','LXGW WenKai','Microsoft YaHei'],listBookHighlights:mocks.listHighlights,addBookHighlight:mocks.addHighlight,removeBookHighlight:mocks.removeHighlight,getNote:mocks.getNote,saveNote:mocks.saveNote}}));
 vi.mock('pdfjs-dist/build/pdf.worker.min.mjs?url',()=>({default:'mock-worker.mjs'}));
 vi.mock('pdfjs-dist',()=>{
  class MockPDFDataRangeTransport {
@@ -76,6 +81,8 @@ beforeEach(()=>{
  mocks.read.mockImplementation(async(_id,index)=>new TextEncoder().encode(JSON.stringify([{kind:'text',text:`Chapter ${index+1} <script>literal only</script>`}])).buffer);
  mocks.readIllu.mockResolvedValue(new ArrayBuffer(8));
  mocks.progress.mockResolvedValue(undefined);mocks.add.mockResolvedValue([1]);mocks.remove.mockResolvedValue([]);
+ mocks.listHighlights.mockResolvedValue([]);mocks.addHighlight.mockImplementation(async input=>({id:99,comicBookId:input.bookId,pageIndex:input.pageIndex,blockIndex:input.blockIndex,startOffset:input.startOffset,endOffset:input.endOffset,selectedText:input.selectedText,note:input.note??'',color:input.color??'yellow',createdAt:'2026-12-26T00:00:00Z'}));mocks.removeHighlight.mockResolvedValue([]);
+ mocks.getNote.mockResolvedValue({body:'',revision:0});mocks.saveNote.mockImplementation(async(_target,body,rev)=>({body,revision:rev+1}));
  vi.stubGlobal('ResizeObserver',class{observe(){}disconnect(){}});
 });
 afterEach(()=>{cleanup();vi.unstubAllGlobals();});
@@ -163,6 +170,49 @@ describe('local EPUB reader',()=>{
   fireEvent.click(screen.getByRole('button',{name:'阅读设置'}));
   expect(screen.queryByRole('radiogroup',{name:'阅读皮肤'})).toBeNull();
   expect(document.querySelector('.reader-panel .private-note')).toBeNull();
+ });
+ it('switches EPUB writing direction to vertical-rl and applies installed local system font',async()=>{
+  reader();await screen.findByText('Chapter 2 <script>literal only</script>');
+  fireEvent.click(screen.getByRole('button',{name:'阅读设置'}));
+  chooseOption(screen.getByRole('combobox',{name:'排版方向'}),'VERTICAL_RL');
+  await waitFor(()=>expect(Array.from(screen.getByRole('combobox',{name:'本机已装字体'}).parentElement!.querySelector('select')!.options).some(o=>o.value==='LXGW WenKai')).toBe(true));
+  chooseOption(screen.getByRole('combobox',{name:'本机已装字体'}),'LXGW WenKai');
+  const article=document.querySelector('.epub-chapter') as HTMLElement;
+  expect(article.classList.contains('is-vertical-rl')).toBe(true);
+  expect(article.style.fontFamily).toContain('LXGW WenKai');
+ });
+ it('decouples note sending with undo from highlighting and lets clicking highlights remove or recolor them',async()=>{
+  reader();const paragraph=await screen.findByText('Chapter 2 <script>literal only</script>');
+  const selectRange=()=>{
+   const textNode=paragraph.firstChild!;
+   const range=document.createRange();
+   range.setStart(textNode,0);range.setEnd(textNode,9);
+   range.getBoundingClientRect=()=>({left:120,right:260,top:180,bottom:200,width:140,height:20,x:120,y:180,toJSON:()=>{}}) as DOMRect;
+   const sel=window.getSelection()!;
+   sel.removeAllRanges();sel.addRange(range);
+   fireEvent.mouseUp(document.querySelector('.document-viewport')!);
+  };
+  // 1. 写入笔记不再自动把文字标黄，落盘后依然支持一键撤销还原
+  selectRange();
+  expect(await screen.findByRole('button',{name:'复制纯文本'})).toBeTruthy();
+  fireEvent.click(screen.getByRole('button',{name:'写入笔记'}));
+  expect(mocks.addHighlight).not.toHaveBeenCalled();
+  await waitFor(()=>expect(mocks.saveNote).toHaveBeenCalledWith(expect.anything(),expect.stringContaining('Chapter 2'),expect.any(Number)),{timeout:2000});
+  const undoBtn=await screen.findByRole('button',{name:'撤销写入'});
+  fireEvent.click(undoBtn);
+  await waitFor(()=>expect(mocks.saveNote).toHaveBeenCalledWith(expect.anything(),'',expect.any(Number)));
+
+  // 2. 点彩色圆点仅标高亮，点击正文高亮可直接取消
+  selectRange();
+  fireEvent.click(await screen.findByRole('button',{name:'高亮划线 (yellow)'}));
+  await waitFor(()=>expect(mocks.addHighlight).toHaveBeenCalledWith(expect.objectContaining({bookId:3,pageIndex:1,selectedText:'Chapter 2',color:'yellow'})));
+  const mark=document.querySelector<HTMLElement>('mark.book-user-highlight.hl-yellow')!;
+  expect(mark?.textContent).toBe('Chapter 2');
+  mark.getBoundingClientRect=()=>({left:120,right:220,top:180,bottom:200,width:100,height:20,x:120,y:180,toJSON:()=>{}}) as DOMRect;
+  fireEvent.click(mark);
+  fireEvent.click(await screen.findByRole('button',{name:'取消高亮'}));
+  await waitFor(()=>expect(mocks.removeHighlight).toHaveBeenCalledWith(3,opened.book.revision,99));
+  expect(document.querySelector('mark.book-user-highlight')).toBeNull();
  });
  it('loads trailing illustrations on scroll and paged turns without overflowing the queue or yanking scrollTop',async()=>{
   vi.stubGlobal('Image',class{src='';naturalWidth=800;naturalHeight=1200;decode(){return Promise.resolve();}});
@@ -377,5 +427,87 @@ describe('local PDF webtoon and range reader',()=>{
   }finally{
    HTMLCanvasElement.prototype.getContext=origGetContext;
   }
+ });
+
+ it('keeps PDF comic artwork untouched when switching skins or backdrop colors unless page color adaptation is explicitly enabled',async()=>{
+  mocks.pdfGetDocArgs=null;
+  mocks.pdfRenderCalls=[];
+  mocks.pdfConfig={numPages:1,pages:[{width:600,height:800}],outline:[]};
+  mocks.readPdfRange.mockImplementation(async(_id:number,begin:number,end:number)=>new Uint8Array(end-begin).buffer);
+  const origGetContext=HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext=(()=>({}) as never);
+  try{
+   const pdfOpened:ComicOpenResult={book:{id:77,nodeId:12,revision:'pdf-skin-rev',sourceKind:'ZIP_ARCHIVE',documentFormat:'PDF',sourceSize:1024*1024,displayName:'Comic.pdf',pageCount:1,modifiedAt:'2026-12-26',indexError:null,progress:null},pages:[{pageIndex:0,pageName:'1.pdf'}],bookmarks:[]};
+   render(<I18nProvider><DocumentReaderPage opened={pdfOpened} onBack={vi.fn()} onProgress={vi.fn()}/></I18nProvider>);
+   await waitFor(()=>expect(document.querySelector('[data-pdf-page="0"]')).toBeTruthy());
+
+   fireEvent.click(screen.getByRole('button',{name:'阅读皮肤'}));
+   fireEvent.click(screen.getByRole('radio',{name:'暗夜柔墨'}));
+   const shell=document.querySelector('.document-reader') as HTMLElement;
+   expect(shell.classList.contains('has-reading-skin')).toBe(true);
+   expect(shell.classList.contains('is-pdf-dark-skin')).toBe(false);
+   expect(document.querySelector('.pdf-paper-tint')).toBeNull();
+
+   fireEvent.click(screen.getByRole('radio',{name:'羊皮暖棕'}));
+   expect(shell.classList.contains('is-pdf-dark-skin')).toBe(false);
+   expect(document.querySelector('.pdf-paper-tint')).toBeNull();
+
+   // Opt-in checkbox explicitly enables tint/invert for text-only PDFs.
+   fireEvent.click(screen.getByRole('checkbox',{name:/页面本体适配纸色/}));
+   expect(document.querySelector('.pdf-paper-tint')).toBeTruthy();
+   fireEvent.click(screen.getByRole('radio',{name:'暗夜柔墨'}));
+   expect(shell.classList.contains('is-pdf-dark-skin')).toBe(true);
+
+   // Changing backdrop color in settings resets skin back to ORIGINAL without inverting artwork.
+   fireEvent.click(screen.getByRole('button',{name:'阅读设置'}));
+   chooseOption(screen.getByRole('combobox',{name:'阅读背景'}),'BLACK');
+   expect(shell.classList.contains('reader-bg-black')).toBe(true);
+   expect(shell.classList.contains('is-pdf-dark-skin')).toBe(false);
+   expect(document.querySelector('.pdf-paper-tint')).toBeNull();
+  }finally{
+   HTMLCanvasElement.prototype.getContext=origGetContext;
+  }
+ });
+
+ it('turns PDF pages via left/right pointer hot-zones and preserves existing highlights when recolor fails',async()=>{
+  mocks.pdfGetDocArgs=null;
+  mocks.pdfRenderCalls=[];
+  mocks.pdfConfig={numPages:2,pages:[{width:600,height:800},{width:600,height:800}],outline:[]};
+  mocks.readPdfRange.mockImplementation(async(_id:number,begin:number,end:number)=>new Uint8Array(end-begin).buffer);
+  const origGetContext=HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext=(()=>({}) as never);
+  try{
+   const pdfOpened:ComicOpenResult={book:{id:78,nodeId:12,revision:'pdf-hotzone-rev',sourceKind:'ZIP_ARCHIVE',documentFormat:'PDF',sourceSize:1024*1024,displayName:'TwoPage.pdf',pageCount:2,modifiedAt:'2026-12-26',indexError:null,progress:null},pages:[{pageIndex:0,pageName:'1.pdf'},{pageIndex:1,pageName:'2.pdf'}],bookmarks:[]};
+   render(<I18nProvider><DocumentReaderPage opened={pdfOpened} onBack={vi.fn()} onProgress={vi.fn()}/></I18nProvider>);
+   await waitFor(()=>expect(document.querySelector('[data-pdf-page="0"]')).toBeTruthy());
+   const vp=document.querySelector('.document-viewport') as HTMLElement;
+   vp.getBoundingClientRect=()=>({left:0,top:0,right:1000,bottom:800,width:1000,height:800,x:0,y:0,toJSON:()=>{}}) as DOMRect;
+
+   // Clicking the right 30% hot-zone must advance to page 2 (not swallowed by a duplicate onClick handler).
+   fireEvent.click(vp,{button:0,clientX:900,clientY:400});
+   await waitFor(()=>expect(screen.getByText(/第 2 \/ 2 页/)).toBeTruthy());
+
+   // Clicking the left 30% hot-zone must return to page 1.
+   fireEvent.click(vp,{button:0,clientX:100,clientY:400});
+   await waitFor(()=>expect(screen.getByText(/第 1 \/ 2 页/)).toBeTruthy());
+  }finally{
+   HTMLCanvasElement.prototype.getContext=origGetContext;
+  }
+
+  cleanup();
+  // Verify recolorHighlight adds the replacement before removing the original so a failure keeps the original intact.
+  mocks.listHighlights.mockResolvedValueOnce([
+   {id:55,comicBookId:3,pageIndex:1,blockIndex:0,startOffset:0,endOffset:9,selectedText:'Chapter 2',note:'保留批注',color:'yellow',createdAt:'2026-12-26T00:00:00Z'},
+  ]);
+  mocks.addHighlight.mockRejectedValueOnce(new Error('COMIC_PAGE_CHANGED'));
+  reader();
+  await screen.findByText('Chapter 2');
+  const mark=document.querySelector<HTMLElement>('mark.book-user-highlight.hl-yellow')!;
+  mark.getBoundingClientRect=()=>({left:120,right:220,top:180,bottom:200,width:100,height:20,x:120,y:180,toJSON:()=>{}}) as DOMRect;
+  fireEvent.click(mark);
+  fireEvent.click(await screen.findByRole('button',{name:'更换高亮颜色 (green)'}));
+  await screen.findByRole('alert');
+  expect(mocks.removeHighlight).not.toHaveBeenCalled();
+  expect(document.querySelector('mark.book-user-highlight.hl-yellow')).toBeTruthy();
  });
 });

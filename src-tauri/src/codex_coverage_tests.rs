@@ -375,7 +375,7 @@ impl Fixture {
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-            39
+            40
         );
         Self {
             db,

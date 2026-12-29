@@ -3,6 +3,8 @@ export type MarkdownInline =
   | {kind: 'text' | 'code'; text: string}
   | {kind: 'strong' | 'emphasis' | 'strike' | 'highlight'; children: MarkdownInline[]}
   | {kind: 'link'; href: string; children: MarkdownInline[]}
+  | {kind: 'wikilink'; target: string; label: string}
+  | {kind: 'timestamp'; raw: string; seconds: number}
   | {kind: 'image'; alt: string; src: string; external: boolean};
 export type MarkdownCallout = 'NOTE' | 'TIP' | 'IMPORTANT' | 'WARNING' | 'CAUTION';
 export type MarkdownAlignment = 'left' | 'center' | 'right';
@@ -74,6 +76,37 @@ export function parseMarkdownInline(source: string, depth = 0): MarkdownInline[]
         i = end + fence.length; continue;
       }
     }
+    if (source[i] === '[' && source[i + 1] === '[') {
+      const wiki = /^\[\[([^\]\n|]{1,120})(?:\|([^\]\n]{1,120}))?\]\]/.exec(source.slice(i));
+      if (wiki) {
+        const target = decodeMarkdownEntities(wiki[1]).trim();
+        const label = decodeMarkdownEntities(wiki[2] ?? wiki[1]).trim();
+        if (target) {
+          flush();
+          nodes.push({kind: 'wikilink', target, label: label || target});
+          i += wiki[0].length; continue;
+        }
+      }
+    }
+    if (source[i] === '[' || (source[i] >= '0' && source[i] <= '9')) {
+      const prevChar = i > 0 ? source[i - 1] : '';
+      const validBoundary = !prevChar || !/[0-9A-Za-z:/.-]/.test(prevChar);
+      if (validBoundary) {
+        const ts = /^(\[)?(\d{1,2}):([0-5]\d)(?::([0-5]\d))?(\])?(?![0-9A-Za-z:/.-])/.exec(source.slice(i));
+        if (ts && Boolean(ts[1]) === Boolean(ts[5])) {
+          const a = Number(ts[2]);
+          const b = Number(ts[3]);
+          const c = ts[4] !== undefined ? Number(ts[4]) : null;
+          const valid = c !== null ? a <= 23 : a <= 59;
+          if (valid) {
+            const seconds = c !== null ? a * 3600 + b * 60 + c : a * 60 + b;
+            flush();
+            nodes.push({kind: 'timestamp', raw: ts[0], seconds});
+            i += ts[0].length; continue;
+          }
+        }
+      }
+    }
     if (source[i] === '[' || (source[i] === '!' && source[i + 1] === '[')) {
       const image = source[i] === '!';
       const link = image
@@ -120,7 +153,27 @@ export function parseMarkdownInline(source: string, depth = 0): MarkdownInline[]
 }
 
 export function markdownInlineText(inlines: MarkdownInline[]): string {
-  return inlines.map(item => 'text' in item ? item.text : item.kind === 'image' ? item.alt : markdownInlineText(item.children)).join('');
+  return inlines.map(item =>
+    'text' in item ? item.text
+      : item.kind === 'image' ? item.alt
+        : item.kind === 'wikilink' ? item.label
+          : item.kind === 'timestamp' ? item.raw
+            : markdownInlineText(item.children),
+  ).join('');
+}
+
+export function extractWikiLinks(body: string): string[] {
+  const out: string[] = [];
+  const stripped = body
+    .replace(/^```[\s\S]*?^```[ \t]*$/gm, '')
+    .replace(/`[^`\n]+`/g, '');
+  const re = /\[\[([^\]\n|]{1,120})(?:\|[^\]\n]{1,120})?\]\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(stripped)) !== null) {
+    const target = decodeMarkdownEntities(match[1]).trim();
+    if (target && !out.includes(target)) out.push(target);
+  }
+  return out;
 }
 
 /** Split only actual cell separators: escaped pipes and pipes in code spans stay in the cell. */

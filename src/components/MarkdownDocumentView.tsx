@@ -54,6 +54,10 @@ export type MarkdownDocumentViewProps = {
   onAnchorNavigate?: (id: string) => void;
   resolveLocalImage?: (assetPath: string) => Promise<ArrayBuffer>;
   assetScopeKey?: string;
+  contextNodeId?: number | null;
+  onWikiLinkNavigate?: (target: string) => void;
+  onTimestampJump?: (seconds: number, raw: string) => void;
+  onDoubleClickLine?: (line: number) => void;
 };
 
 function detectMarkdownImageMime(bytes: Uint8Array): string | null {
@@ -146,8 +150,8 @@ function LocalMarkdownImage({
 }
 
 /** No HTML injection, remote images, remote navigation or arbitrary DOM mutation. */
-export function MarkdownDocumentView({body, document: provided, onToggleTask, readOnly = false, searchQuery = '', activeMatch = 0, onMatchCountChange, onAnchorNavigate, resolveLocalImage, assetScopeKey}: MarkdownDocumentViewProps) {
-  const {language} = useI18n();
+export function MarkdownDocumentView({body, document: provided, onToggleTask, readOnly = false, searchQuery = '', activeMatch = 0, onMatchCountChange, onAnchorNavigate, resolveLocalImage, assetScopeKey, contextNodeId, onWikiLinkNavigate, onTimestampJump, onDoubleClickLine}: MarkdownDocumentViewProps) {
+  const {language, t} = useI18n();
   const copy = workbenchV2Copy[language];
   const root = useRef<HTMLDivElement>(null);
   const doc = useMemo(() => provided ?? parseMarkdownDocument(body), [provided, body]);
@@ -188,6 +192,41 @@ export function MarkdownDocumentView({body, document: provided, onToggleTask, re
     const inline = (items: MarkdownInline[], allowFigure = false): ReactNode[] => items.map((item, index) => {
       if (item.kind === 'text') return <span key={index}>{leaf(item.text)}</span>;
       if (item.kind === 'code') return <code key={index}>{leaf(item.text)}</code>;
+      if (item.kind === 'wikilink') {
+        const trigger = () => {
+          if (onWikiLinkNavigate) onWikiLinkNavigate(item.target);
+          else window.dispatchEvent(new CustomEvent('m2shelf:open-wikilink', {detail: {target: item.target}}));
+        };
+        return (
+          <button
+            key={index}
+            type="button"
+            className="wb-md-wikilink"
+            title={t('note.wikiLinkOpen', {title: item.target})}
+            onClick={trigger}
+          >
+            {leaf(item.label)}
+          </button>
+        );
+      }
+      if (item.kind === 'timestamp') {
+        const trigger = () => {
+          if (onTimestampJump) onTimestampJump(item.seconds, item.raw);
+          else window.dispatchEvent(new CustomEvent('m2shelf:jump-timestamp', {detail: {seconds: item.seconds, raw: item.raw, nodeId: contextNodeId ?? null, body}}));
+        };
+        return (
+          <button
+            key={index}
+            type="button"
+            className="wb-md-timestamp"
+            title={t('note.timestampJump', {time: item.raw})}
+            onClick={trigger}
+          >
+            <span aria-hidden="true">▶</span>
+            {leaf(item.raw)}
+          </button>
+        );
+      }
       if (item.kind === 'image') {
         const altNode = item.alt ? leaf(item.alt) : null;
         if (item.external) {
@@ -242,7 +281,7 @@ export function MarkdownDocumentView({body, document: provided, onToggleTask, re
       const items = block.items.map((item, index) => {
         if (index) offset++;
         const content = inline(item.inlines);
-        return <li key={item.line} className={item.checked ? 'is-done' : undefined}>{item.checked === undefined ? content : <label><input type="checkbox" checked={item.checked} disabled={readOnly || !onToggleTask} onChange={() => onToggleTask?.(item.line)}/><span>{content}</span></label>}</li>;
+        return <li key={item.line} data-md-line={item.line} className={item.checked ? 'is-done' : undefined}>{item.checked === undefined ? content : <label><input type="checkbox" checked={item.checked} disabled={readOnly || !onToggleTask} onChange={() => onToggleTask?.(item.line)}/><span>{content}</span></label>}</li>;
       });
       return block.ordered ? <ol key={block.id} {...attrs} start={block.start}>{items}</ol> : <ul key={block.id} {...attrs} className={block.items.some(item => item.checked !== undefined) ? 'wb-md-checklist' : undefined}>{items}</ul>;
     }
@@ -255,6 +294,26 @@ export function MarkdownDocumentView({body, document: provided, onToggleTask, re
     const rows = block.rows.map((cells, index) => {offset++; return row(cells, false, index);});
     return <div key={block.id} {...attrs} className="wb-md-table-wrap"><table className="wb-md-table"><thead>{head}</thead><tbody>{rows}</tbody></table></div>;
   };
-  return <div className="wb-md-preview" ref={root} tabIndex={-1}>{doc.blocks.map(renderBlock)}</div>;
+  return (
+    <div
+      className={`wb-md-preview${onDoubleClickLine ? ' is-quick-editable' : ''}`}
+      ref={root}
+      tabIndex={-1}
+      onDoubleClick={event => {
+        if (!onDoubleClickLine) return;
+        const target = event.target as HTMLElement | null;
+        if (!target || target.closest('button, a, input, label, .wb-md-code-toolbar')) return;
+        const lineHost = target.closest<HTMLElement>('[data-md-line]');
+        if (!lineHost) return;
+        const parsedLine = Number(lineHost.dataset.mdLine);
+        if (Number.isFinite(parsedLine) && parsedLine >= 0) {
+          event.preventDefault();
+          onDoubleClickLine(parsedLine);
+        }
+      }}
+    >
+      {doc.blocks.map(renderBlock)}
+    </div>
+  );
 }
 export const SafeMarkdownPreview = MarkdownDocumentView;

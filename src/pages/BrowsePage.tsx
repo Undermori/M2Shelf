@@ -1,3 +1,4 @@
+import {isUnboundWork} from '../lib/round8UiCopy';
 import {useCollection} from '../lib/collectionState';
 import { CollectionSortControl } from "../components/CollectionSortControl";
 import { SmartMixedBrowser, type SmartPresentation } from "../components/SmartMixedBrowser";
@@ -11,7 +12,9 @@ import { Icon } from "../components/Icon";
 import { LoadingState } from "../components/LoadingState";
 import { MediaFileList } from "../components/MediaFileList";
 import { PosterGrid } from "../components/PosterGrid";
+import { PosterDensityControl } from "../components/PosterDensityControl";
 import {CollectionFilters} from "../components/CollectionFilters";
+import {ActiveFilterChips} from "../components/ActiveFilterChips";
 import { OtherResourceList } from "../components/OtherResourceList";
 import { SelectionToolbar } from "../components/SelectionToolbar";
 import { compareMediaNodes, nodeMatchesQuery, nodeDisplayTitle, nodeTypeLabel } from "../lib/format";
@@ -62,7 +65,7 @@ interface BrowsePageProps {
 
 export function BrowsePage({ onLogicalCount,onReadComic,data, currentNode, loading, viewMode, onViewMode, filter, onFilter, tagFilterId, onTagFilter, sort, onSort, onRoot, onBreadcrumb, onOpenNode, onMenu, onNodeAction, onBangumi, onRetryCover, onPlay, onRevealMedia, onOpenResource, onRevealResource, onScan, onAddRoot, coverRevision, editMode, selectedNodeIds, matchBusy, onEditMode, onToggleSelection, onSelectAll, onClearSelection, onBatchTags, onBatchFavorites, onBatchMenu, onMatch }: BrowsePageProps) {
   const { language, number, t } = useI18n();
-  const collection=useCollection();const stateScope=`library:${data?.root.id??0}`;const stateFilter=collection?.filters[stateScope]??'';
+  const collection=useCollection();const stateScope=`library:${data?.root.id??0}`;const stateFilter=collection?.filters[stateScope]??'';const unboundOnly=collection?.unbound[stateScope]??false;
   const [presentation,setPresentation]=useState<SmartPresentation|null>(null);
   useEffect(()=>setPresentation(null),[data?.root.id,currentNode?.id]);
   const smart=data?.root.bookOrganizationStrategy==='SMART_MIXED'&&!currentNode;
@@ -74,16 +77,17 @@ export function BrowsePage({ onLogicalCount,onReadComic,data, currentNode, loadi
   const nodes = useMemo(() => {
     const query = filter.trim().toLocaleLowerCase();
     return [...(data?.nodes ?? [])]
+      .filter((node) => !unboundOnly || isUnboundWork(node))
       .filter((node) => nodeMatchesQuery(node, query, language))
       .filter(node=>!collection||collection.matches(collection.nodeTargets(node),stateFilter))
-      .filter((node) => effectiveTagFilterId == null || node.userTags.some((tag) => tag.id === effectiveTagFilterId))
+      .filter((node) => collection ? collection.matchesTags(node, effectiveTagFilterId, stateScope) : (effectiveTagFilterId == null || node.userTags.some((tag) => tag.id === effectiveTagFilterId)))
       .sort((a, b) => compareMediaNodes(a, b, sort, language));
-  }, [collection,stateFilter,data?.nodes, effectiveTagFilterId, filter, language, sort]);
+  }, [collection,stateFilter,stateScope,unboundOnly,data?.nodes, effectiveTagFilterId, filter, language, sort]);
   const mediaFiles = data?.mediaFiles ?? [];
   const reading = readingFiles((data?.comicBooks ?? []).filter(book=>!collection||collection.matches([{kind:"BOOK",id:book.id}],stateFilter)), stateFilter?[]:data?.resourceFiles ?? []);
   const resourceFiles = reading.other;
   const title = smart&&presentation?presentation.title:currentNode ? nodeDisplayTitle(currentNode, language) : data?.root.displayName ?? t("browse.libraryFallback");
-  const hasActiveFilter = Boolean(filter.trim()) || effectiveTagFilterId != null||!!stateFilter;
+  const hasActiveFilter = Boolean(filter.trim()) || effectiveTagFilterId != null || (collection?.activeMultiTagCount(smart?presentation?.nodes??[]:data?.nodes??[],stateScope)??0) > 0 || !!stateFilter || unboundOnly;
   const directCount = mediaFiles.length + (bookLibrary?reading.count:0);
 
   if (loading && !data) return <LoadingState />;
@@ -102,16 +106,18 @@ export function BrowsePage({ onLogicalCount,onReadComic,data, currentNode, loadi
           </div>
           <div className="toolbar-actions">
             <button aria-pressed={editMode} className={`button secondary edit-mode-button ${editMode ? "is-active" : ""}`} onClick={() => onEditMode(!editMode)} type="button"><Icon name="edit" />{editMode ? t("selection.exit") : t("selection.editMode")}</button>
-            <button className="button secondary scan-button" aria-label={editMode?undefined:t("browse.matchExisting")} title={t("browse.matchExisting")} disabled={matchBusy || (editMode && selectedNodeIds.size === 0)} onClick={() => onMatch(editMode ? [...selectedNodeIds] : (smart?presentation?.visibleNodes??[]:data.nodes).map((node) => node.id), editMode)} type="button"><Icon name="match" />{matchBusy ? t("selection.matching") : editMode ? t("selection.rematchSelectedCount", { count: number(selectedNodeIds.size) }) : t("layout.match")}</button>
-            <button className="button secondary scan-button" aria-label={currentNode?t("browse.scanAndMatchDirectory"):t("browse.scanAndMatchLibrary")} title={currentNode?t("browse.scanAndMatchDirectory"):t("browse.scanAndMatchLibrary")} disabled={matchBusy} onClick={onScan} type="button"><Icon name="refresh" />{t("layout.scan")}</button>
+            <button className="button secondary scan-button" aria-label={editMode?undefined:t("browse.matchExisting")} title={t("browse.matchExisting")} disabled={matchBusy || (editMode && selectedNodeIds.size === 0)} onClick={() => onMatch(editMode ? [...selectedNodeIds] : (smart?presentation?.visibleNodes??[]:data.nodes).map((node) => node.id), editMode)} type="button"><Icon name="match" />{matchBusy ? t("selection.matching") : editMode ? t("selection.rematchSelectedCount", { count: number(selectedNodeIds.size) }) : t("layout.fillMetadata")}</button>
+            <button className="button primary scan-button" aria-label={currentNode?t("browse.scanAndMatchDirectory"):t("browse.scanAndMatchLibrary")} title={currentNode?t("browse.scanAndMatchDirectory"):t("browse.scanAndMatchLibrary")} disabled={matchBusy} onClick={onScan} type="button"><Icon name="refresh" />{t("layout.scanNew")}</button>
           </div>
         </div>
           <div className="browse-controls collection-filters">
             <label className="search-field"><Icon name="search" /><input aria-label={t("browse.filterAria")} onChange={(event) => onFilter(event.target.value)} placeholder={t("browse.filterPlaceholder")} value={filter} />{filter && <button aria-label={t("all.clearFilter")} onClick={() => onFilter("")} type="button"><Icon name="close" /></button>}</label>
-            <CollectionFilters nodes={smart?presentation?.nodes??[]:data.nodes} value={tagFilterId} onChange={onTagFilter} scope={stateScope}/>
+            <CollectionFilters nodes={smart?presentation?.nodes??[]:data.nodes} value={tagFilterId} onChange={onTagFilter} scope={stateScope} metadata/>
             <CollectionSortControl value={sort} onChange={onSort} />
+            {viewMode === "grid" && <PosterDensityControl />}
             <div className="view-toggle" aria-label={t("common.displayMode")}><button className={viewMode === "grid" ? "is-active" : ""} onClick={() => onViewMode("grid")} title={t("common.grid")} type="button"><Icon name="grid" /></button><button className={viewMode === "list" ? "is-active" : ""} onClick={() => onViewMode("list")} title={t("common.list")} type="button"><Icon name="list" /></button></div>
           </div>
+          <ActiveFilterChips nodes={smart?presentation?.nodes??[]:data.nodes} scope={stateScope} tagFilterId={tagFilterId} onClearTag={() => onTagFilter(null)} metadata />
       </header>
 
       <div className="page-content">

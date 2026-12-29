@@ -5,6 +5,7 @@ import { EmptyState } from "../components/EmptyState";
 import { Icon } from "../components/Icon";
 import { LoadingState } from "../components/LoadingState";
 import { PosterGrid } from "../components/PosterGrid";
+import { PosterDensityControl } from "../components/PosterDensityControl";
 import { SelectionToolbar } from "../components/SelectionToolbar";
 import { compareMediaNodes, nodeMatchesQuery } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -65,21 +66,22 @@ export function FavoritesPage(props: FavoritesPageProps) {
       <header className="page-toolbar">
         {selectedFolder && <div className="toolbar-topline">
           <button className="all-resources-location favorites-location" onClick={props.onBack} type="button"><Icon name="arrow-left" />{t("favorites.back")}</button>
-          <div className="toolbar-actions">
-            <button aria-pressed={props.editMode} className={`button secondary edit-mode-button ${props.editMode ? "is-active" : ""}`} onClick={() => props.onEditMode(!props.editMode)} type="button"><Icon name="edit" />{props.editMode ? t("selection.exit") : t("selection.editMode")}</button>
-            <button className="button secondary" onClick={() => props.onRename(selectedFolder)} type="button"><Icon name="edit" />{t("favorites.rename")}</button>
-            <button className="button secondary" onClick={() => props.onDelete(selectedFolder)} type="button"><Icon name="trash" />{t("favorites.delete")}</button>
-          </div>
         </div>}
         <div className="page-title-row">
           <div className="page-heading-title"><h1>{selectedFolder?.name ?? t("favorites.title")}</h1>{selectedFolder && <span className="collection-count">{t("favorites.itemCount", { count: number(visibleNodes.length) })}</span>}</div>
           {!selectedFolder && <div className="toolbar-actions"><button className="button primary" onClick={props.onCreate} type="button"><Icon name="plus" />{t("favorites.create")}</button></div>}
-          {selectedFolder && <div className="browse-controls">
-            <label className="search-field"><Icon name="search" /><input aria-label={t("favorites.filterAria")} onChange={(event) => props.onFilter(event.target.value)} placeholder={t("favorites.filterPlaceholder")} value={props.filter} />{props.filter && <button aria-label={t("common.clear")} onClick={() => props.onFilter("")} type="button"><Icon name="close" /></button>}</label>
-            <CollectionSortControl value={props.sort} onChange={props.onSort} />
-            <div className="view-toggle" aria-label={t("common.displayMode")}><button className={props.viewMode === "grid" ? "is-active" : ""} onClick={() => props.onViewMode("grid")} title={t("common.grid")} type="button"><Icon name="grid" /></button><button className={props.viewMode === "list" ? "is-active" : ""} onClick={() => props.onViewMode("list")} title={t("common.list")} type="button"><Icon name="list" /></button></div>
+          {selectedFolder && <div className="toolbar-actions">
+            <button aria-pressed={props.editMode} className={`button secondary edit-mode-button ${props.editMode ? "is-active" : ""}`} onClick={() => props.onEditMode(!props.editMode)} type="button"><Icon name="edit" />{props.editMode ? t("selection.exit") : t("selection.editMode")}</button>
+            <button className="button secondary" onClick={() => props.onRename(selectedFolder)} type="button"><Icon name="edit" />{t("favorites.rename")}</button>
+            <button className="button secondary" onClick={() => props.onDelete(selectedFolder)} type="button"><Icon name="trash" />{t("favorites.delete")}</button>
           </div>}
         </div>
+        {selectedFolder && <div className="browse-controls">
+          <label className="search-field"><Icon name="search" /><input aria-label={t("favorites.filterAria")} onChange={(event) => props.onFilter(event.target.value)} placeholder={t("favorites.filterPlaceholder")} value={props.filter} />{props.filter && <button aria-label={t("common.clear")} onClick={() => props.onFilter("")} type="button"><Icon name="close" /></button>}</label>
+          <CollectionSortControl value={props.sort} onChange={props.onSort} />
+          {props.viewMode === "grid" && <PosterDensityControl />}
+          <div className="view-toggle" aria-label={t("common.displayMode")}><button className={props.viewMode === "grid" ? "is-active" : ""} onClick={() => props.onViewMode("grid")} title={t("common.grid")} type="button"><Icon name="grid" /></button><button className={props.viewMode === "list" ? "is-active" : ""} onClick={() => props.onViewMode("list")} title={t("common.list")} type="button"><Icon name="list" /></button></div>
+        </div>}
       </header>
       <div className="page-content">
         {!selectedFolder && <>

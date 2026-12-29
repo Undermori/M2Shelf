@@ -265,14 +265,37 @@ export function SettingsPage({active=true,onScanAdded, aboutRequest=0, onRootPol
   };
   const presetSkinOptions = PRESET_READING_SKIN_ORDER.map(id => ({ id, label: t(`text.theme${id}` as MessageKey) }));
 
+  const scrollToSection = (id: string) => {
+    const target = document.getElementById(id);
+    if (!target) return;
+    const reduced = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    target.scrollIntoView?.({ behavior: reduced ? "auto" : "smooth", block: "start" });
+  };
+  const settingAnchors = [
+    { id: "settings-roots", label: t("settings.rootsTitle") },
+    { id: "settings-player", label: t("settings.playerTitle") },
+    { id: "settings-browse", label: t("settings.browseScanTitle") },
+    { id: "settings-reader", label: t("comic.defaults") },
+    { id: "settings-appearance", label: t("settings.appearanceTitle") },
+    { id: "settings-cache", label: t("settings.cacheTitle") },
+    { id: "settings-about", label: t("settings.aboutTitle") },
+  ];
+
   if (loading) return <LoadingState label={t("settings.loading")} />;
   return (
     <section className="settings-page">
-      <header className="settings-header"><div className="settings-title-row"><h1>{t("settings.title")}</h1><span className={`settings-save-status${saveState === "saved" || saveState === "saving" ? " is-visible" : ""}`} role="status" aria-live="polite" aria-atomic="true">{saveState !== "idle" && <><Icon name={saving || saveState === "saving" ? "refresh" : "check"} />{saving || saveState === "saving" ? t("settings.autoSaving") : t("settings.autoSaved")}</>}</span></div></header>
+      <header className="settings-header">
+        <div className="settings-title-row"><h1>{t("settings.title")}</h1><span className={`settings-save-status${saveState === "saved" || saveState === "saving" ? " is-visible" : ""}`} role="status" aria-live="polite" aria-atomic="true">{saveState !== "idle" && <><Icon name={saving || saveState === "saving" ? "refresh" : "check"} />{saving || saveState === "saving" ? t("settings.autoSaving") : t("settings.autoSaved")}</>}</span></div>
+        <nav className="settings-quick-nav" aria-label={t("settings.title")}>
+          {settingAnchors.map(item => (
+            <a key={item.id} href={`#${item.id}`} onClick={event => { event.preventDefault(); scrollToSection(item.id); }}>{item.label}</a>
+          ))}
+        </nav>
+      </header>
       {!desktopAvailable && <div className="preview-banner"><Icon name="info" /><span><strong>{t("settings.previewTitle")}</strong><small>{t("settings.previewDescription")}</small></span></div>}
 
       <div className="settings-layout">
-        <section className="settings-section">
+        <section id="settings-roots" className="settings-section">
           <div className="settings-section-heading"><span className="settings-symbol coral"><Icon name="folder" /></span><div><h2>{t("settings.rootsTitle")}</h2></div><button className="button secondary" disabled={!desktopAvailable} onClick={onAddRoot} type="button"><Icon name="plus" />{t("settings.addDirectory")}</button></div>
           <div className="settings-section-body">
           {roots.length === 0 ? <EmptyState compact icon="folder" title={t("settings.noDirectory")} description={t("settings.noDirectoryDescription")} /> : <div className="settings-root-list">{roots.map((root) => (
@@ -282,14 +305,14 @@ export function SettingsPage({active=true,onScanAdded, aboutRequest=0, onRootPol
           </div>
         </section>
 
-        <section className="settings-section">
+        <section id="settings-player" className="settings-section">
           <div className="settings-section-heading"><span className="settings-symbol navy"><Icon name="play" /></span><div><h2>{t("settings.playerTitle")}</h2></div></div>
           <div className="settings-section-body">
           <PlayerSettings/>
           </div>
         </section>
 
-        <section className="settings-section">
+        <section id="settings-browse" className="settings-section">
           <div className="settings-section-heading"><span className="settings-symbol gold"><Icon name="settings" /></span><div><h2>{t("settings.browseScanTitle")}</h2></div></div>
           <div className="settings-section-body">
           <div className="settings-preference-list"><label className="field-label"><span>{t("settings.defaultView")}</span><Select disabled={!settings} onChange={(event) => changeSettings((current) => ({ ...current, defaultViewMode: event.target.value as "GRID" | "LIST" }))} value={settings?.defaultViewMode ?? "GRID"}><option value="GRID">{t("settings.posterGrid")}</option><option value="LIST">{t("settings.compactList")}</option></Select></label><label className="field-label"><span>{t("settings.seriesCoverMode")}</span><Select disabled={!settings} onChange={(event) => changeSettings((current) => ({ ...current, seriesCoverMode: event.target.value as SeriesCoverMode }))} value={settings?.seriesCoverMode ?? "COLLAGE"}><option value="COLLAGE">{t("settings.seriesCoverCollage")}</option><option value="FIRST">{t("settings.seriesCoverFirst")}</option></Select><small className="field-hint">{t("settings.seriesCoverModeDescription")}</small></label><label className="switch-field settings-switch-row"><span><strong>{t("settings.enableBangumi")}</strong><small>{t("settings.bangumiNetwork")}</small></span><input aria-label={t("settings.enableBangumi")} checked={settings?.bangumiSearchEnabled ?? false} disabled={!settings} onChange={(event) => changeSettings((current) => ({ ...current, bangumiSearchEnabled: event.target.checked }))} type="checkbox" /><i /></label>
@@ -307,7 +330,7 @@ export function SettingsPage({active=true,onScanAdded, aboutRequest=0, onRootPol
           </div>
         </section>
 
-        <section className="settings-section comic-settings">
+        <section id="settings-reader" className="settings-section comic-settings">
           <div className="settings-section-heading"><span className="settings-symbol navy"><Icon name="work"/></span><div><h2>{t('comic.defaults')}</h2></div></div>
           <div className="settings-section-body">
           <div className="settings-columns">
@@ -315,9 +338,10 @@ export function SettingsPage({active=true,onScanAdded, aboutRequest=0, onRootPol
             <label className="field-label"><span>{t('comic.layout')}</span><Select disabled={!settings} value={reader.layout} onChange={e=>changeSettings(s=>({...s,comicReader:{...(s.comicReader??defaultComicReaderSettings),layout:e.target.value as ComicReaderSettings['layout']}}))}><option value="DOUBLE">{t('comic.double')}</option><option value="SINGLE">{t('comic.single')}</option></Select></label>
             <label className="field-label"><span>{t('comic.mode')}</span><Select disabled={!settings} value={reader.mode} onChange={e=>changeSettings(s=>({...s,comicReader:{...(s.comicReader??defaultComicReaderSettings),mode:e.target.value as ComicReaderSettings['mode']}}))}><option value="PAGED">{t('comic.paged')}</option><option value="SCROLL">{t('comic.scroll')}</option><option value="WEBTOON">{t('comic.webtoon')}</option></Select></label>
           </div><label className="switch-field settings-switch-row"><span><strong>{t('comic.wideAlone')}</strong></span><input disabled={!settings} type="checkbox" checked={reader.widePageAlone} onChange={e=>changeSettings(s=>({...s,comicReader:{...(s.comicReader??defaultComicReaderSettings),widePageAlone:e.target.checked}}))}/><i/></label>
+          <label className="switch-field settings-switch-row"><span><strong>{t('comic.coverPageAlone')}</strong></span><input disabled={!settings} type="checkbox" checked={Boolean(reader.coverPageAlone)} onChange={e=>changeSettings(s=>({...s,comicReader:{...(s.comicReader??defaultComicReaderSettings),coverPageAlone:e.target.checked}}))}/><i/></label>
           </div>
         </section>
-        <section className="settings-section">
+        <section id="settings-appearance" className="settings-section">
           <div className="settings-section-heading"><span className="settings-symbol coral"><Icon name="globe" /></span><div><h2>{t("settings.appearanceTitle")}</h2></div></div>
           <div className="settings-section-body">
           <div className="settings-columns">
@@ -332,7 +356,7 @@ export function SettingsPage({active=true,onScanAdded, aboutRequest=0, onRootPol
           </div>
         </section>
 
-        <section className="settings-section">
+        <section id="settings-cache" className="settings-section">
           <div className="settings-section-heading"><span className="settings-symbol green"><Icon name="database" /></span><div><h2>{t("settings.cacheTitle")}</h2></div></div>
           <div className="settings-section-body">
           <label className="field-label cache-directory-field"><span>{t("settings.cacheDirectory")}</span><div className="path-input"><input disabled={!settings} readOnly title={settings?.coverCacheDirectory} value={settings?.coverCacheDirectory ?? ""} /><button disabled={!desktopAvailable || !settings} onClick={() => void chooseCacheDirectory()} type="button">{t("settings.change")}</button><button disabled={!desktopAvailable} onClick={() => void openCache()} type="button">{t("common.open")}</button></div></label>

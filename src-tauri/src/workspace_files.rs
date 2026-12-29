@@ -60,6 +60,7 @@ pub struct WorkspaceFolder {
     pub target: Option<Target>,
     pub node_id: Option<i64>,
     pub created_at: String,
+    pub pinned: bool,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +169,61 @@ fn validate_target(c: &Connection, t: Option<Target>) -> AppResult<()> {
     }
     Ok(())
 }
+const PINNED_FOLDERS_KEY: &str = "workspace_pinned_folders";
+
+pub(crate) fn read_pinned_ids(c: &Connection) -> Vec<i64> {
+    let raw: Option<String> = c
+        .query_row(
+            "SELECT value FROM settings WHERE key=?1",
+            [PINNED_FOLDERS_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let parsed: Vec<i64> = serde_json::from_str(&raw).unwrap_or_default();
+    let mut ids = Vec::with_capacity(parsed.len());
+    for id in parsed {
+        if id > 0 && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn write_pinned_ids(c: &Connection, ids: &[i64]) -> AppResult<()> {
+    if ids.is_empty() {
+        sql(c.execute("DELETE FROM settings WHERE key=?1", [PINNED_FOLDERS_KEY]))?;
+    } else {
+        let encoded = serde_json::to_string(ids).map_err(|_| "WORKSPACE_READ_FAILED")?;
+        sql(c.execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![PINNED_FOLDERS_KEY, encoded],
+        ))?;
+    }
+    Ok(())
+}
+
+fn sort_folders_with_pins(
+    mut rows: Vec<WorkspaceFolder>,
+    pinned_ids: &[i64],
+) -> Vec<WorkspaceFolder> {
+    for f in &mut rows {
+        f.pinned = pinned_ids.contains(&f.id);
+    }
+    rows.sort_by_key(|f| {
+        pinned_ids
+            .iter()
+            .position(|&pid| pid == f.id)
+            .map(|idx| (0_u8, idx))
+            .unwrap_or((1_u8, usize::MAX))
+    });
+    rows
+}
+
 fn folder_row(r: &Row<'_>) -> rusqlite::Result<WorkspaceFolder> {
     Ok(WorkspaceFolder {
         id: r.get(0)?,
@@ -177,6 +233,7 @@ fn folder_row(r: &Row<'_>) -> rusqlite::Result<WorkspaceFolder> {
         target: target(r.get(4)?, r.get(5)?),
         node_id: None,
         created_at: r.get(6)?,
+        pinned: false,
     })
 }
 const FOLDERS: &str = "SELECT id,path,alias,note,node_id,book_id,created_at FROM workspace_folders";
@@ -188,18 +245,22 @@ fn visible_folder(c: &Connection, mut f: WorkspaceFolder) -> WorkspaceFolder {
     f
 }
 fn folder(c: &Connection, id: i64) -> AppResult<WorkspaceFolder> {
-    let f = sql(c
+    let mut f = sql(c
         .query_row(&format!("{FOLDERS} WHERE id=?1"), [id], folder_row)
         .optional())?
     .ok_or("WORKSPACE_NOT_FOUND")?;
+    f.pinned = read_pinned_ids(c).contains(&f.id);
     Ok(visible_folder(c, f))
 }
+fn folders_conn(c: &Connection) -> AppResult<Vec<WorkspaceFolder>> {
+    let mut s = sql(c.prepare(&format!("{FOLDERS} ORDER BY created_at DESC,id DESC")))?;
+    let result = sql(sql(s.query_map([], folder_row))?.collect::<rusqlite::Result<Vec<_>>>())?;
+    let visible: Vec<WorkspaceFolder> = result.into_iter().map(|f| visible_folder(c, f)).collect();
+    let pinned_ids = read_pinned_ids(c);
+    Ok(sort_folders_with_pins(visible, &pinned_ids))
+}
 pub fn folders(db: &Database) -> AppResult<Vec<WorkspaceFolder>> {
-    db.read_snapshot(|c| {
-        let mut s = sql(c.prepare(&format!("{FOLDERS} ORDER BY created_at DESC,id DESC")))?;
-        let result = sql(sql(s.query_map([], folder_row))?.collect::<rusqlite::Result<Vec<_>>>())?;
-        Ok(result.into_iter().map(|f| visible_folder(c, f)).collect())
-    })
+    db.read_snapshot(folders_conn)
 }
 fn plain(path: &Path, directory: bool) -> AppResult<()> {
     crate::collection_backup::plain(path, directory).map_err(|_| "WORKSPACE_PATH".into())
@@ -412,14 +473,47 @@ pub fn update(
     Ok(result)
 }
 pub fn remove(db: &Database, id: i64) -> AppResult<()> {
-    if sql(db
-        .connect()?
-        .execute("DELETE FROM workspace_folders WHERE id=?1", [id]))?
-        != 1
-    {
+    let mut c = db.connect()?;
+    let tx = sql(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+    if sql(tx.execute("DELETE FROM workspace_folders WHERE id=?1", [id]))? != 1 {
         return Err("WORKSPACE_NOT_FOUND".into());
     }
+    let mut pinned_ids = read_pinned_ids(&tx);
+    let before = pinned_ids.len();
+    pinned_ids.retain(|&pid| pid != id);
+    if pinned_ids.len() != before {
+        write_pinned_ids(&tx, &pinned_ids)?;
+    }
+    sql(tx.commit())?;
     Ok(())
+}
+pub fn set_pinned(db: &Database, id: i64, pinned: bool) -> AppResult<Vec<WorkspaceFolder>> {
+    let mut c = db.connect()?;
+    let tx = sql(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+    let exists: bool = sql(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_folders WHERE id=?1)",
+        [id],
+        |r| r.get(0),
+    ))?;
+    if !exists {
+        return Err("WORKSPACE_NOT_FOUND".into());
+    }
+    let mut existing_stmt = sql(tx.prepare("SELECT id FROM workspace_folders"))?;
+    let existing: std::collections::HashSet<i64> =
+        sql(sql(existing_stmt.query_map([], |r| r.get::<_, i64>(0)))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>())?;
+    drop(existing_stmt);
+    let mut pinned_ids: Vec<i64> = read_pinned_ids(&tx)
+        .into_iter()
+        .filter(|pid| *pid != id && existing.contains(pid))
+        .collect();
+    if pinned {
+        pinned_ids.insert(0, id);
+    }
+    write_pinned_ids(&tx, &pinned_ids)?;
+    let list = folders_conn(&tx)?;
+    sql(tx.commit())?;
+    Ok(list)
 }
 fn extension(path: &Path) -> String {
     path.extension()
@@ -1146,6 +1240,16 @@ fn source(
         metadata,
         file,
     })
+}
+pub(crate) fn open_checked_file(
+    db: &Database,
+    id: i64,
+    relative: &str,
+) -> AppResult<(fs::File, PathBuf, PathBuf, u64, String)> {
+    let s = source(db, id, relative, None)?;
+    let size = s.metadata.len();
+    let ext = extension(&s.path);
+    Ok((s.file, s.path, s.root, size, ext))
 }
 fn recheck(db: &Database, id: i64, relative: &str, s: &CheckedSource) -> AppResult<()> {
     if registered_root(db, id)?.1 != s.root || safe_path(&s.root, relative, false)? != s.path {
@@ -2138,7 +2242,7 @@ mod tests {
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-            39
+            40
         );
         assert!(c
             .query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
@@ -2323,6 +2427,84 @@ mod tests {
         assert_eq!(
             fs::read_to_string(outside.join("private.txt")).unwrap(),
             "outside fixture"
+        );
+    }
+    #[test]
+    fn pinning_folders_persists_sorts_and_cleans_up_on_remove() {
+        let (temp, db, _first_root, id1) = fixture();
+        let second_root = temp.path().join("project_two");
+        let third_root = temp.path().join("project_three");
+        fs::create_dir(&second_root).unwrap();
+        fs::create_dir(&third_root).unwrap();
+        let id2 = import(&db, second_root.to_string_lossy().into_owned())
+            .unwrap()
+            .id;
+        let id3 = import(&db, third_root.to_string_lossy().into_owned())
+            .unwrap()
+            .id;
+
+        let initial = folders(&db).unwrap();
+        assert_eq!(
+            initial.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![id3, id2, id1]
+        );
+        assert!(initial.iter().all(|f| !f.pinned));
+
+        let after_pin1 = set_pinned(&db, id1, true).unwrap();
+        assert_eq!(
+            after_pin1
+                .iter()
+                .map(|f| (f.id, f.pinned))
+                .collect::<Vec<_>>(),
+            vec![(id1, true), (id3, false), (id2, false)]
+        );
+
+        let after_pin2 = set_pinned(&db, id2, true).unwrap();
+        assert_eq!(
+            after_pin2
+                .iter()
+                .map(|f| (f.id, f.pinned))
+                .collect::<Vec<_>>(),
+            vec![(id2, true), (id1, true), (id3, false)]
+        );
+
+        // Fresh read persists order and pinned flags.
+        let reloaded = folders(&db).unwrap();
+        assert_eq!(
+            reloaded
+                .iter()
+                .map(|f| (f.id, f.pinned))
+                .collect::<Vec<_>>(),
+            vec![(id2, true), (id1, true), (id3, false)]
+        );
+
+        // Unpin restores creation order for unpinned items.
+        let after_unpin2 = set_pinned(&db, id2, false).unwrap();
+        assert_eq!(
+            after_unpin2
+                .iter()
+                .map(|f| (f.id, f.pinned))
+                .collect::<Vec<_>>(),
+            vec![(id1, true), (id3, false), (id2, false)]
+        );
+
+        // Removing a pinned folder cleans up persisted pin entry.
+        remove(&db, id1).unwrap();
+        let conn = db.connect().unwrap();
+        assert!(read_pinned_ids(&conn).is_empty());
+        drop(conn);
+        assert_eq!(
+            folders(&db)
+                .unwrap()
+                .iter()
+                .map(|f| f.id)
+                .collect::<Vec<_>>(),
+            vec![id3, id2]
+        );
+
+        assert_eq!(
+            set_pinned(&db, 999_999, true).err().as_deref(),
+            Some("WORKSPACE_NOT_FOUND")
         );
     }
 }

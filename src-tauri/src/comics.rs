@@ -78,7 +78,7 @@ pub fn book_is_re(raw: &str) -> bool {
     .is_match(raw)
 }
 pub fn clean_title(raw: &str) -> String {
-    let stem = if matches!(extension(Path::new(raw)).as_str(), "cbz" | "zip")
+    let stem = if matches!(extension(Path::new(raw)).as_str(), "cbz" | "cb7" | "zip")
         || crate::ebooks::format(Path::new(raw)).is_some()
     {
         Path::new(raw)
@@ -312,8 +312,14 @@ pub fn is_image(path: &Path) -> bool {
         "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "bmp"
     )
 }
-pub fn is_archive(path: &Path) -> bool {
+pub fn is_cbz(path: &Path) -> bool {
     extension(path) == "cbz"
+}
+pub fn is_cb7(path: &Path) -> bool {
+    extension(path) == "cb7"
+}
+pub fn is_archive(path: &Path) -> bool {
+    is_cbz(path) || is_cb7(path)
 }
 pub fn modified(metadata: &fs::Metadata) -> String {
     metadata
@@ -463,6 +469,7 @@ fn index_checked_source(
     let reader = file.try_clone().map_err(|_| "COMIC_READ_FAILED")?;
     let pages = match format {
         Some(format) => crate::ebooks::index_file(reader, format),
+        None if is_cb7(path) => archive_pages_cb7_file(reader, control),
         None => archive_pages_file(reader, control),
     };
     crate::comic_reader::validate_file_handle(&file, path, root, size, stamp)?;
@@ -525,6 +532,178 @@ pub(crate) fn archive_pages_file(
     }
     sort_pages(&mut pages);
     Ok(pages)
+}
+
+fn map_cb7_error(err: &sevenz_rust2::Error) -> String {
+    let text = err.to_string().to_ascii_lowercase();
+    if text.contains("password") || text.contains("encrypt") || text.contains("aes") {
+        "COMIC_ARCHIVE_ENCRYPTED".into()
+    } else {
+        "COMIC_ARCHIVE_DAMAGED".into()
+    }
+}
+
+pub(crate) fn archive_pages_cb7_file(
+    mut file: File,
+    control: Option<&ScanControl>,
+) -> AppResult<Vec<IndexedPage>> {
+    let reader = sevenz_rust2::ArchiveReader::new(&mut file, sevenz_rust2::Password::empty())
+        .map_err(|e| map_cb7_error(&e))?;
+    let archive = reader.archive();
+    if archive.files.len() > MAX_ARCHIVE_ENTRIES {
+        return Err("COMIC_PAGE_LIMIT".into());
+    }
+    let mut pages = Vec::new();
+    let mut names = HashSet::new();
+    for entry in &archive.files {
+        if control.is_some_and(|c| c.cancel.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("COMIC_SCAN_CANCELLED".into());
+        }
+        let name = entry.name.as_str();
+        if entry.is_anti_item {
+            continue;
+        }
+        if !valid_entry(name)
+            || (entry.has_windows_attributes && (entry.windows_attributes & 0x400 != 0))
+        {
+            return Err("COMIC_ARCHIVE_PATH".into());
+        }
+        if entry.is_directory
+            || !entry.has_stream
+            || name.split('/').any(|s| s.eq_ignore_ascii_case("__MACOSX"))
+            || !is_image(Path::new(name))
+        {
+            continue;
+        }
+        if !names.insert(name.to_lowercase()) {
+            return Err("COMIC_ARCHIVE_DAMAGED".into());
+        }
+        if entry.size > MAX_PAGE_BYTES {
+            return Err("COMIC_PAGE_LIMIT".into());
+        }
+        pages.push(IndexedPage {
+            name: name.to_string(),
+            locator: name.to_string(),
+            size: entry.size,
+            modified: String::new(),
+            crc: entry.has_crc.then_some(entry.crc as u32),
+        });
+        if pages.len() > MAX_PAGES {
+            return Err("COMIC_PAGE_LIMIT".into());
+        }
+    }
+    if pages.is_empty() {
+        return Err("COMIC_NO_PAGES".into());
+    }
+    sort_pages(&mut pages);
+    Ok(pages)
+}
+
+const MAX_CB7_SCAN_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+fn ieee_crc32(bytes: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if (c & 1) != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *slot = c;
+        }
+        t
+    });
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+pub(crate) fn read_cb7_entry(
+    file: &mut File,
+    locator: &str,
+    expected_size: u64,
+    expected_crc: Option<u32>,
+) -> AppResult<Vec<u8>> {
+    if !valid_entry(locator) {
+        return Err("COMIC_ARCHIVE_PATH".into());
+    }
+    let mut reader = sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty())
+        .map_err(|e| map_cb7_error(&e))?;
+    if reader.archive().files.len() > MAX_ARCHIVE_ENTRIES {
+        return Err("COMIC_PAGE_LIMIT".into());
+    }
+    let mut scanned_bytes = 0u64;
+    let mut target_meta = None;
+    for entry in &reader.archive().files {
+        if entry.is_anti_item {
+            continue;
+        }
+        if entry.name == locator && !entry.is_directory && entry.has_stream {
+            target_meta = Some(entry);
+            scanned_bytes = scanned_bytes.saturating_add(entry.size);
+            break;
+        }
+        if !entry.is_directory && entry.has_stream {
+            scanned_bytes = scanned_bytes.saturating_add(entry.size);
+            if scanned_bytes > MAX_CB7_SCAN_UNCOMPRESSED_BYTES {
+                return Err("COMIC_PAGE_LIMIT".into());
+            }
+        }
+    }
+    let target_meta = target_meta.ok_or_else(|| "COMIC_PAGE_CHANGED".to_string())?;
+    if target_meta.has_windows_attributes && (target_meta.windows_attributes & 0x400 != 0) {
+        return Err("COMIC_ARCHIVE_PATH".into());
+    }
+    let entry_crc = target_meta.has_crc.then_some(target_meta.crc as u32);
+    if target_meta.size != expected_size || entry_crc != expected_crc {
+        return Err("COMIC_PAGE_CHANGED".into());
+    }
+    if target_meta.size > MAX_PAGE_BYTES || scanned_bytes > MAX_CB7_SCAN_UNCOMPRESSED_BYTES {
+        return Err("COMIC_PAGE_LIMIT".into());
+    }
+    let mut found: Option<Vec<u8>> = None;
+    let mut over_limit = false;
+    reader
+        .for_each_entries(|entry, data| {
+            if !entry.is_anti_item
+                && !entry.is_directory
+                && entry.has_stream
+                && entry.name == locator
+            {
+                let mut bytes = Vec::with_capacity(expected_size.min(4 * 1024 * 1024) as usize);
+                data.take(MAX_PAGE_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(sevenz_rust2::Error::from)?;
+                if bytes.len() as u64 > MAX_PAGE_BYTES {
+                    over_limit = true;
+                } else {
+                    found = Some(bytes);
+                }
+                return Ok(false);
+            }
+            Ok(true)
+        })
+        .map_err(|e| map_cb7_error(&e))?;
+    if over_limit {
+        return Err("COMIC_PAGE_LIMIT".into());
+    }
+    let bytes = found.ok_or_else(|| "COMIC_PAGE_CHANGED".to_string())?;
+    if bytes.len() as u64 != expected_size {
+        return Err("COMIC_ARCHIVE_DAMAGED".into());
+    }
+    if let Some(crc) = expected_crc {
+        if ieee_crc32(&bytes) != crc {
+            return Err("COMIC_ARCHIVE_DAMAGED".into());
+        }
+    }
+    Ok(bytes)
 }
 
 struct ComicScan<'a> {
@@ -3767,5 +3946,192 @@ mod tests {
         for (path, bytes) in originals {
             assert_eq!(fs::read(path).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn cb7_archive_indexes_reads_pages_and_extracts_cover_without_disk_extraction() {
+        let (_temp, db, root) = fixture();
+        let cb7_path = Path::new(&root.path).join("Vol01.cb7");
+        let img = image();
+        {
+            let file = File::create(&cb7_path).unwrap();
+            let mut writer = sevenz_rust2::ArchiveWriter::new(file).unwrap();
+            for name in ["02.png", "01.png"] {
+                let mut entry = sevenz_rust2::ArchiveEntry::new_file(name);
+                entry.size = img.len() as u64;
+                writer
+                    .push_archive_entry(entry, Some(std::io::Cursor::new(img.clone())))
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        scan(&db, &root);
+        let all_books: Vec<ComicBook> = db
+            .read_snapshot(|c| {
+                let mut s = c.prepare("SELECT id FROM comic_books ORDER BY id").unwrap();
+                let ids: Vec<i64> = s
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                Ok(ids
+                    .into_iter()
+                    .map(|id| super::book_by_id(c, id).unwrap().unwrap())
+                    .collect::<Vec<_>>())
+            })
+            .unwrap();
+        assert_eq!(all_books.len(), 1);
+        let book = &all_books[0];
+        assert_eq!(book.page_count, 2);
+        assert!(book.index_error.is_none());
+        let opened = comic_reader::open(&db, book.id).unwrap();
+        assert_eq!(opened.pages[0].page_name, "01.png");
+        assert_eq!(opened.pages[1].page_name, "02.png");
+        let page0 =
+            comic_reader::read_page_at_revision(&db, book.id, 0, Some(&book.revision)).unwrap();
+        assert_eq!(page0, img);
+        assert!(comic_reader::read_page_at_revision(&db, book.id, 0, Some("stale")).is_err());
+
+        // 校验 CB7 首页封面来源与 poster_cache 可识别性
+        let cover_src = comic_reader::first_image_cover_source(&db, book.node_id)
+            .unwrap()
+            .expect("cb7 node should expose first page cover");
+        assert_eq!(cover_src.0, book.id);
+        let cache_dir = _temp.path().join("poster-cache");
+        crate::cache::ensure_directories(&cache_dir).unwrap();
+        let cached = crate::poster_cache::cover_payload(&db, &cache_dir, book.node_id, 256)
+            .unwrap()
+            .expect("poster_cache should resolve cb7 cover");
+        assert!(!cached.bytes.is_empty());
+    }
+
+    #[test]
+    fn cb7_archive_rejects_traversal_duplicates_empty_damaged_and_crc_mismatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let img = image();
+
+        // 1. 路径穿越与绝对路径条目必须拒绝
+        for (file_name, bad_entry) in [
+            ("traversal.cb7", "../01.png"),
+            ("abs.cb7", "/01.png"),
+            ("drive.cb7", "C:/01.png"),
+        ] {
+            let p = temp.path().join(file_name);
+            let f = File::create(&p).unwrap();
+            let mut w = sevenz_rust2::ArchiveWriter::new(f).unwrap();
+            let mut e = sevenz_rust2::ArchiveEntry::new_file(bad_entry);
+            e.size = img.len() as u64;
+            w.push_archive_entry(e, Some(std::io::Cursor::new(img.clone())))
+                .unwrap();
+            w.finish().unwrap();
+            assert_eq!(
+                archive_pages_cb7_file(File::open(&p).unwrap(), None)
+                    .err()
+                    .unwrap(),
+                "COMIC_ARCHIVE_PATH"
+            );
+        }
+
+        // 2. 损坏/非 7z 文件拒绝
+        let broken = temp.path().join("broken.cb7");
+        fs::write(&broken, b"not-a-7z-archive").unwrap();
+        assert_eq!(
+            archive_pages_cb7_file(File::open(&broken).unwrap(), None)
+                .err()
+                .unwrap(),
+            "COMIC_ARCHIVE_DAMAGED"
+        );
+
+        // 3. 无图片条目的 CB7 返回 COMIC_NO_PAGES
+        let no_img = temp.path().join("no_img.cb7");
+        {
+            let f = File::create(&no_img).unwrap();
+            let mut w = sevenz_rust2::ArchiveWriter::new(f).unwrap();
+            let mut e = sevenz_rust2::ArchiveEntry::new_file("readme.txt");
+            e.size = 5;
+            w.push_archive_entry(e, Some(std::io::Cursor::new(b"hello".to_vec())))
+                .unwrap();
+            w.finish().unwrap();
+        }
+        assert_eq!(
+            archive_pages_cb7_file(File::open(&no_img).unwrap(), None)
+                .err()
+                .unwrap(),
+            "COMIC_NO_PAGES"
+        );
+
+        // 4. 大小写碰撞重复图片名拒绝
+        let dup = temp.path().join("dup.cb7");
+        {
+            let f = File::create(&dup).unwrap();
+            let mut w = sevenz_rust2::ArchiveWriter::new(f).unwrap();
+            for name in ["01.png", "01.PNG"] {
+                let mut e = sevenz_rust2::ArchiveEntry::new_file(name);
+                e.size = img.len() as u64;
+                w.push_archive_entry(e, Some(std::io::Cursor::new(img.clone())))
+                    .unwrap();
+            }
+            w.finish().unwrap();
+        }
+        assert_eq!(
+            archive_pages_cb7_file(File::open(&dup).unwrap(), None)
+                .err()
+                .unwrap(),
+            "COMIC_ARCHIVE_DAMAGED"
+        );
+
+        // 5. read_cb7_entry 严格校验 locator、size 与 CRC32
+        let valid = temp.path().join("valid.cb7");
+        {
+            let f = File::create(&valid).unwrap();
+            let mut w = sevenz_rust2::ArchiveWriter::new(f).unwrap();
+            let mut e = sevenz_rust2::ArchiveEntry::new_file("01.png");
+            e.size = img.len() as u64;
+            w.push_archive_entry(e, Some(std::io::Cursor::new(img.clone())))
+                .unwrap();
+            w.finish().unwrap();
+        }
+        let indexed = archive_pages_cb7_file(File::open(&valid).unwrap(), None).unwrap();
+        assert_eq!(indexed.len(), 1);
+        let page = &indexed[0];
+        assert_eq!(
+            read_cb7_entry(
+                &mut File::open(&valid).unwrap(),
+                "../01.png",
+                page.size,
+                page.crc
+            )
+            .unwrap_err(),
+            "COMIC_ARCHIVE_PATH"
+        );
+        assert_eq!(
+            read_cb7_entry(
+                &mut File::open(&valid).unwrap(),
+                &page.locator,
+                page.size + 1,
+                page.crc
+            )
+            .unwrap_err(),
+            "COMIC_PAGE_CHANGED"
+        );
+        assert_eq!(
+            read_cb7_entry(
+                &mut File::open(&valid).unwrap(),
+                &page.locator,
+                page.size,
+                Some(page.crc.unwrap_or(0) ^ 0xFFFF)
+            )
+            .unwrap_err(),
+            "COMIC_PAGE_CHANGED"
+        );
+        let got = read_cb7_entry(
+            &mut File::open(&valid).unwrap(),
+            &page.locator,
+            page.size,
+            page.crc,
+        )
+        .unwrap();
+        assert_eq!(got, img);
+        assert_eq!(ieee_crc32(b"123456789"), 0xCBF4_3926);
     }
 }

@@ -80,6 +80,33 @@ describe('comic library setup and reader',()=>{
   fireEvent.click(screen.getByRole('button',{name:'仍然离开'}));
   await waitFor(()=>expect(forceBack).toHaveBeenCalledOnce());
  });
+ it('supports solo cover spread offset via toggle or O hotkey and left/right hotzone click plus drag-to-pan',async()=>{
+  reader();
+  await screen.findByRole('img',{name:'第 1 / 8 页'});
+  expect(screen.getAllByRole('img').map(img=>img.getAttribute('alt'))).toEqual(['第 2 / 8 页','第 1 / 8 页']);
+  // Toggle solo cover page with 'o' hotkey: page 0 stands alone, then [1,2] pair up in RTL order.
+  fireEvent.keyDown(window,{key:'o'});
+  await waitFor(()=>expect(screen.getAllByRole('img').map(img=>img.getAttribute('alt'))).toEqual(['第 1 / 8 页']));
+  // Click left hotzone (<30%) in RTL mode advances to spread [1, 2] rendered as [3, 2] -> 第 3 / 8, 第 2 / 8.
+  const vp=document.querySelector('.reader-viewport') as HTMLDivElement;
+  vp.getBoundingClientRect=()=>({left:0,top:0,right:1000,bottom:600,width:1000,height:600,x:0,y:0,toJSON:()=>{}}) as DOMRect;
+  fireEvent.click(vp,{clientX:100,clientY:300,button:0});
+  await waitFor(()=>expect(screen.getAllByRole('img').map(img=>img.getAttribute('alt'))).toEqual(['第 3 / 8 页','第 2 / 8 页']));
+  // Dragging across an overflowing viewport pans scroll offsets and suppresses edge click.
+  Object.defineProperty(vp,'scrollWidth',{configurable:true,value:1600});
+  Object.defineProperty(vp,'clientWidth',{configurable:true,value:1000});
+  Object.defineProperty(vp,'scrollHeight',{configurable:true,value:1200});
+  Object.defineProperty(vp,'clientHeight',{configurable:true,value:600});
+  vp.scrollLeft=200;vp.scrollTop=150;
+  vp.dispatchEvent(new MouseEvent('pointerdown',{bubbles:true,button:0,clientX:500,clientY:300}));
+  vp.dispatchEvent(new MouseEvent('pointermove',{bubbles:true,button:0,clientX:440,clientY:250}));
+  vp.dispatchEvent(new MouseEvent('pointerup',{bubbles:true,button:0,clientX:440,clientY:250}));
+  expect(vp.scrollLeft).toBe(260);
+  expect(vp.scrollTop).toBe(200);
+  // Click right after drag is suppressed and does not turn pages.
+  fireEvent.click(vp,{clientX:100,clientY:300,button:0});
+  expect(screen.getAllByRole('img').map(img=>img.getAttribute('alt'))).toEqual(['第 3 / 8 页','第 2 / 8 页']);
+ });
 });
 
 

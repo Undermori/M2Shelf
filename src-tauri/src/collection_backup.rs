@@ -17,7 +17,7 @@ use std::{
 use uuid::Uuid;
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
-const SCHEMA: i64 = 39;
+const SCHEMA: i64 = 40;
 const MAX_DB: u64 = 512 * 1024 * 1024;
 const MAX_COVERS: u64 = 256 * 1024 * 1024;
 const MAX_COVER: u64 = 15 * 1024 * 1024;
@@ -44,6 +44,7 @@ const SAFE_SETTINGS: &[&str] = &[
     "workbench_sort_files",
     "workbench_sort_gallery",
     "workbench_sort_notes",
+    "workspace_pinned_folders",
 ];
 
 fn err<T>(_: T) -> String {
@@ -366,11 +367,18 @@ fn check_db(path: &Path, expected: &[(String, String, String)]) -> AppResult<Vec
     let compatible = expected
         .iter()
         .filter(|(_, name, _)| {
-            (version >= 39
+            (version >= 40
                 || !matches!(
                     name.as_str(),
-                    "workspace_file_meta" | "workspace_file_meta_star"
+                    "book_highlights"
+                        | "idx_book_highlights_book_page"
+                        | "media_playback_positions"
                 ))
+                && (version >= 39
+                    || !matches!(
+                        name.as_str(),
+                        "workspace_file_meta" | "workspace_file_meta_star"
+                    ))
                 && (version >= 38
                     || !matches!(
                         name.as_str(),
@@ -1720,7 +1728,7 @@ mod tests {
 
     #[test]
     fn schema32_to_38_backups_validate_before_staged_upgrade() {
-        for old_schema in [32, 33, 34, 35, 36, 37, 38] {
+        for old_schema in [32, 33, 34, 35, 36, 37, 38, 39] {
             let (t, app, db, archive) = fixture();
             export(&db, &app, &archive).unwrap();
             let p = prepare(&app, &archive).unwrap();
@@ -1728,7 +1736,10 @@ mod tests {
             let old = t.path().join("legacy.db");
             snapshot(&dir.join("collection.db"), &old).unwrap();
             let c = Connection::open(&old).unwrap();
-            c.execute_batch("DROP TABLE workspace_file_meta; DELETE FROM mediashelf_schema_migrations WHERE version>=39;").unwrap();
+            c.execute_batch("DROP TABLE book_highlights; DROP TABLE media_playback_positions; DELETE FROM mediashelf_schema_migrations WHERE version>=40;").unwrap();
+            if old_schema < 39 {
+                c.execute_batch("DROP TABLE workspace_file_meta; DELETE FROM mediashelf_schema_migrations WHERE version>=39;").unwrap();
+            }
             if old_schema < 38 {
                 c.execute_batch("DROP TABLE workspace_folders; DROP TABLE mpv_playback_sessions; DELETE FROM mediashelf_schema_migrations WHERE version>=38;").unwrap();
             }
@@ -1782,7 +1793,7 @@ mod tests {
                         |r| r.get::<_, i64>(0)
                     )
                     .unwrap(),
-                39
+                40
             );
             assert_eq!(
                 db.connect()
@@ -1794,5 +1805,73 @@ mod tests {
             );
             assert_eq!(db.get_root(1).unwrap().hidden_from_all, old_schema >= 35);
         }
+    }
+
+    #[test]
+    fn schema40_roundtrip_preserves_highlights_playback_positions_and_pinned_folders() {
+        let (_t, app, db, archive) = fixture();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "INSERT INTO book_highlights(comic_book_id, page_index, block_index, start_offset, end_offset, selected_text, note, color, created_at)
+                 VALUES(2, 0, 1, 2, 8, '关键台词', '核对出处', 'green', '2026-12-26T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            let media_id: i64 = conn
+                .query_row("SELECT id FROM media_files LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO media_playback_positions(media_file_id, position_seconds, duration_seconds, updated_at)
+                 VALUES(?1, 321.5, 1440.0, '2026-12-26T00:00:00Z')",
+                [media_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES('workspace_pinned_folders', '[1]') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [],
+            )
+            .unwrap();
+        }
+
+        export(&db, &app, &archive).unwrap();
+
+        // 清空本地表数据后从备份恢复，核对 schema 40 新数据与安全设置键完整还原
+        {
+            let conn = db.connect().unwrap();
+            conn.execute_batch(
+                "DELETE FROM book_highlights; DELETE FROM media_playback_positions; DELETE FROM settings WHERE key='workspace_pinned_folders';",
+            )
+            .unwrap();
+        }
+        let prepared = prepare(&app, &archive).unwrap();
+        arm(&app, &prepared.token, &db).unwrap();
+        assert_eq!(startup(&app).unwrap(), Some("BACKUP_RESTORED"));
+
+        let conn = db.connect().unwrap();
+        let hl_text: String = conn
+            .query_row(
+                "SELECT selected_text FROM book_highlights WHERE comic_book_id=2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hl_text, "关键台词");
+        let pos: f64 = conn
+            .query_row(
+                "SELECT position_seconds FROM media_playback_positions LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!((pos - 321.5).abs() < 0.01);
+        let pinned: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='workspace_pinned_folders'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pinned, "[1]");
     }
 }

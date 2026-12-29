@@ -1102,21 +1102,31 @@ pub fn target_links(db: &Database, t: Target) -> AppResult<TargetWorkbenchLinks>
             item.node_id = item.target.and_then(|tt| crate::collection::validate(c, tt).ok());
             item.target_title = target_title(c, item.target)?;
         }
+        let pinned_ids = crate::workspace_files::read_pinned_ids(c);
         let mut ws = sql(c.prepare(
             "SELECT id,path,alias,note,node_id,book_id,created_at FROM workspace_folders WHERE (?1 IS NULL OR node_id=?1) AND (?2 IS NULL OR book_id=?2) ORDER BY created_at DESC, id DESC LIMIT 24",
         ))?;
-        let workspace_folders = sql(sql(ws.query_map(params![n, b], |r| {
+        let mut workspace_folders = sql(sql(ws.query_map(params![n, b], |r| {
+            let folder_id: i64 = r.get(0)?;
             let folder_target = target(r.get(4)?, r.get(5)?);
             Ok(crate::workspace_files::WorkspaceFolder {
-                id: r.get(0)?,
+                id: folder_id,
                 path: r.get(1)?,
                 alias: r.get(2)?,
                 note: r.get(3)?,
                 target: folder_target,
                 node_id: folder_target.and_then(|tt| crate::collection::validate(c, tt).ok()),
                 created_at: r.get(6)?,
+                pinned: pinned_ids.contains(&folder_id),
             })
         }))?.collect::<rusqlite::Result<Vec<_>>>())?;
+        workspace_folders.sort_by_key(|f| {
+            pinned_ids
+                .iter()
+                .position(|&pid| pid == f.id)
+                .map(|idx| (0_u8, idx))
+                .unwrap_or((1_u8, usize::MAX))
+        });
         let note_body: String = c
             .query_row(
                 "SELECT body FROM private_notes WHERE (?1 IS NOT NULL AND node_id=?1) OR (?2 IS NOT NULL AND book_id=?2)",
