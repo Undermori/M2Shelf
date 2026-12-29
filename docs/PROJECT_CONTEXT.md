@@ -1,5 +1,9 @@
 # M²Shelf 当前项目上下文
 
+## 2026-12-29 公开发布 0.5.23
+
+`v0.5.23`（`c92f1a40f2ac2865dcaa70ddfaf477ea9520c9a3`）的 Windows x64 安装包与 Portable 由 GitHub Actions（Run `52430637704`）构建，两项产物均通过 GitHub 官方 Sigstore attestation 校验。经所有者通过加密密钥 U 盘离线签名后，已公开发布 `M2Shelf-Setup-0.5.23-x64.exe`（`13a85578be66e9bc9d5cd6f9ad4cfe16bcd8285acb57ac698d0c2e341a2fae50`，12,487,717 字节）、`M2Shelf-Portable-0.5.23-x64.zip`（`62d5dc2e5262e6e3c0467434f9add505607be207d3e7eaf1c9e96ecf982db85f`，16,776,038 字节）与 `latest.json`（`881601568cf3cc00d7a5efff8f571ac75ebe436e9b1a24afa35b5e4fe01fe1b5`，7,172 字节）至 `Undermori/M2Shelf` Release（ID `501805693`）；经随包 `M2ShelfUpdater.exe`（`146e0d1c0c40a8f0253290f2a0380b96d7fd40a136090f0ddf43c68eba9309cf`）`verify` 验签通过，公开 `/releases/latest/download/latest.json` 返回 `0.5.23`，四语 README 与个人博客介绍文档已同步更新。
+
 ## 2026-12-26 0.5.23 版本准备：阅读器交互、中文检索、续播/试听、笔记联动、Typora 校对工作台与 CB7 支持（schema 40）
 
 - **版本号与发布说明同步**：同步升级 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json`、`tools/portable-key-tool/Cargo.lock` 至 `0.5.23`，并新增四语发布说明 `docs/releases/0.5.23-notes.json`。
